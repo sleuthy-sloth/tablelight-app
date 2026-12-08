@@ -1,0 +1,13 @@
+[package]
+name = "vtt-core"
+description = "Gridloom's pure domain core: events, the shared state machine, deterministic dice. IO-free so it compiles to native (GM host) and wasm (player browsers) and behaves identically."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+blake3.workspace = true

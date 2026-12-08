@@ -1,0 +1,23 @@
+# D&D 5e (2024 rules) — first ruleset package (locked decision, Dec 2026).
+# The 2014 rules ship as dnd5e-2014.yaml; sheet fields genuinely diverge
+# (Weapon Mastery, rest rules) and YAML costs nothing to duplicate.
+
+id: dnd5e-2024
+name: "Dungeons & Dragons 5th Edition (2024)"
+schema: 1
+
+dice:
+  advantage: "2d20kh1"
+  disadvantage: "2d20kl1"
+  death_save: "1d20"
+  initiative: "1d20 + @abilities.DEX.mod"
+
+sheet:
+  fields:
+    level: { kind: number, min: 1, max: 20 }
+    abilities:
+      kind: table
+      rows: [STR, DEX, CON, INT, WIS, CHA]
+      each: { kind: number, min: 1, max: 30 }
+    proficiency_bonus: { kind: derived, formula: "floor((level - 1) / 4) + 2" }
+    classes: { kind: map, value: { kind: number, min: 1 } }
