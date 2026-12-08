@@ -5,3 +5,7 @@ target/
 Cargo.lock.bak
 *.local
 .DS_Store
+# runtime state is machine-local — except the demo vault's, which ships
+.vtt/
+!examples/**/.vtt/
+!examples/**/.vtt/**

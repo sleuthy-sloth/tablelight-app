@@ -5,14 +5,94 @@ import * as THREE from "three";
  * and the player page. Deliberately browser-pure: nothing here imports app
  * code, so any rendering bug reproduces in plain Chrome DevTools.
  *
+ * Coordinate system: 1 world unit = 1 map pixel, origin at the map image's
+ * bottom-left. Grid origins from YAML are image-space (y down, from the
+ * image top) — converted exactly once, here.
+ *
  * Layer plan (bottom to top) — see docs/ARCHITECTURE.md §4:
  *   0 base map quad          4 dynamic lighting (per-light radial shadow FBO)
  *   1 shader-drawn grid      5 fog composite (explored × current visibility)
  *   2 tokens                 6 drawing layer (single canvas texture)
  *   3 walls (debug lines)    7 HTML overlay for pings/measurements
  *
- * This file ships layer 0 plus the render loop; layers land incrementally.
+ * This file ships layers 0–2 plus pan/zoom; lighting and fog are next.
  */
+
+export type GridType = "none" | "square" | "hex-pointy" | "hex-flat";
+
+export interface GridConfig {
+  type: GridType;
+  /** Pixels per cell in map space. */
+  cell: number;
+  /** Map-space pixel of cell (0,0)'s corner — y measured from image top. */
+  origin: [number, number];
+}
+
+export interface MapConfig {
+  url: string;
+  width: number;
+  height: number;
+}
+
+export type TokenSize = "medium" | "large" | "huge" | "gargantuan";
+
+export const TOKEN_CELLS: Record<TokenSize, number> = {
+  medium: 1,
+  large: 2,
+  huge: 3,
+  gargantuan: 4,
+};
+
+export interface TokenView {
+  id: string;
+  actor: string;
+  /** Grid cell [col, row], row 0 = top of the map image. */
+  cell: [number, number];
+  /** The GM console renders hidden tokens; players never receive them. */
+  hidden: boolean;
+  imageUrl: string;
+  size: TokenSize;
+}
+
+type Listener = () => void;
+
+/**
+ * Framework-agnostic view state: UI frameworks write, the renderer reads.
+ * Changes are pushed once; the render loop itself never allocates.
+ */
+export class SceneStore {
+  map: MapConfig | null = null;
+  grid: GridConfig = { type: "none", cell: 0, origin: [0, 0] };
+  tokens: TokenView[] = [];
+
+  private listeners = new Set<Listener>();
+
+  subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  setMap(map: MapConfig | null): void {
+    this.map = map;
+    this.changed();
+  }
+
+  setGrid(grid: GridConfig): void {
+    this.grid = grid;
+    this.changed();
+  }
+
+  setTokens(tokens: TokenView[]): void {
+    this.tokens = tokens;
+    this.changed();
+  }
+
+  private changed(): void {
+    for (const listener of this.listeners) listener();
+  }
+}
 
 export interface TabletopHandles {
   renderer: THREE.WebGLRenderer;
@@ -21,7 +101,32 @@ export interface TabletopHandles {
   dispose(): void;
 }
 
-export function createTabletop(canvas: HTMLCanvasElement): TabletopHandles {
+// GLSL1-style source compiled by THREE as GLSL3 (its prefix macros map
+// varying/gl_FragColor); fwidth is core in ES3 — no extension pragmas.
+const GRID_VERT = /* glsl */ `
+  varying vec2 vMapPx;
+  uniform vec2 uMapSize;
+  void main() {
+    vMapPx = vec2(uv.x * uMapSize.x, (1.0 - uv.y) * uMapSize.y);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const GRID_FRAG = /* glsl */ `
+  varying vec2 vMapPx;
+  uniform float uCell;
+  uniform vec2 uOrigin;
+  uniform float uGridOn;
+  void main() {
+    if (uGridOn < 0.5 || uCell <= 0.5) discard;
+    vec2 c = (vMapPx - uOrigin) / uCell;
+    vec2 w = abs(fract(c - 0.5) - 0.5) / fwidth(c);
+    float line = 1.0 - min(min(w.x, w.y), 1.0);
+    gl_FragColor = vec4(0.02, 0.02, 0.04, line * 0.5);
+  }
+`;
+
+export function createTabletop(canvas: HTMLCanvasElement, store: SceneStore): TabletopHandles {
   const renderer = new THREE.WebGLRenderer({
     canvas,
     antialias: false,
@@ -33,29 +138,220 @@ export function createTabletop(canvas: HTMLCanvasElement): TabletopHandles {
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
   camera.position.z = 1;
 
-  // Placeholder "map" quad — replaced by the textured map pyramid in Phase 1.
-  const quad = new THREE.Mesh(
-    new THREE.PlaneGeometry(1.6, 1),
-    new THREE.MeshBasicMaterial({ color: 0x2a3142 }),
-  );
-  scene.add(quad);
+  const loader = new THREE.TextureLoader();
+  const textures = new Map<string, { tex: THREE.Texture; ready: boolean }>();
 
-  function resize() {
+  function textureFor(url: string): THREE.Texture | null {
+    let entry = textures.get(url);
+    if (!entry) {
+      const tex = loader.load(url, () => {
+        const e = textures.get(url);
+        if (e) {
+          e.ready = true;
+          rebuild(); // pixels arrived — anything waiting on them re-renders
+        }
+      });
+      tex.colorSpace = THREE.SRGBColorSpace;
+      entry = { tex, ready: false };
+      textures.set(url, entry);
+    }
+    return entry.ready ? entry.tex : null;
+  }
+
+  // --- Layer 0: map quad -------------------------------------------------
+  const mapMaterial = new THREE.MeshBasicMaterial({ color: 0x14171d });
+  let mapMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mapMaterial);
+  mapMesh.renderOrder = 0;
+  scene.add(mapMesh);
+
+  // --- Layer 1: shader-drawn grid ----------------------------------------
+  const gridUniforms = {
+    uMapSize: { value: new THREE.Vector2(1, 1) },
+    uCell: { value: 0 },
+    uOrigin: { value: new THREE.Vector2(0, 0) },
+    uGridOn: { value: 0 },
+  };
+  const gridMaterial = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexShader: GRID_VERT,
+    fragmentShader: GRID_FRAG,
+    uniforms: gridUniforms,
+    transparent: true,
+    depthWrite: false,
+  });
+  const gridMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), gridMaterial);
+  gridMesh.renderOrder = 1;
+  scene.add(gridMesh);
+
+  // --- Layer 2: tokens ----------------------------------------------------
+  const tokenGroup = new THREE.Group();
+  tokenGroup.renderOrder = 2;
+  scene.add(tokenGroup);
+  const tokenMeshes = new Map<string, THREE.Mesh>();
+
+  function rebuildMapLayers(): void {
+    const map = store.map;
+    if (!map) return;
+    const tex = textureFor(map.url);
+    mapMaterial.map = tex ?? null;
+    mapMaterial.color.set(tex ? 0xffffff : 0x14171d);
+    mapMaterial.needsUpdate = true;
+    for (const mesh of [mapMesh, gridMesh]) {
+      mesh.geometry.dispose();
+      mesh.geometry = new THREE.PlaneGeometry(map.width, map.height);
+      mesh.position.set(map.width / 2, map.height / 2, mesh === mapMesh ? 0 : 0.1);
+    }
+    gridUniforms.uMapSize.value.set(map.width, map.height);
+    gridUniforms.uCell.value = store.grid.cell;
+    gridUniforms.uOrigin.value.set(store.grid.origin[0], store.grid.origin[1]);
+    gridUniforms.uGridOn.value = store.grid.type === "square" && store.grid.cell > 0 ? 1 : 0;
+    fitToMap(map);
+    rebuildTokens();
+  }
+
+  function tokenWorldPos(token: TokenView): { x: number; y: number } | null {
+    const map = store.map;
+    if (!map) return null;
+    const [col, row] = token.cell;
+    const cells = TOKEN_CELLS[token.size] ?? 1;
+    const imgX = store.grid.origin[0] + (col + cells / 2) * store.grid.cell;
+    const imgY = store.grid.origin[1] + (row + cells / 2) * store.grid.cell;
+    return { x: imgX, y: map.height - imgY };
+  }
+
+  function rebuildTokens(): void {
+    if (!store.map) return;
+    const seen = new Set<string>();
+    for (const token of store.tokens) {
+      seen.add(token.id);
+      const pos = tokenWorldPos(token);
+      if (!pos) continue;
+      const cells = TOKEN_CELLS[token.size] ?? 1;
+      const side = cells * store.grid.cell;
+      let entry = tokenMeshes.get(token.id);
+      if (entry && Math.abs(entry.scale.x * baseSize(entry) - side) > 0.5) {
+        entry.geometry.dispose();
+        entry.geometry = new THREE.PlaneGeometry(side, side);
+      }
+      if (!entry) {
+        entry = new THREE.Mesh(
+          new THREE.PlaneGeometry(side, side),
+          new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false }),
+        );
+        entry.renderOrder = 2;
+        tokenMeshes.set(token.id, entry);
+        tokenGroup.add(entry);
+      }
+      const mat = entry.material as THREE.MeshBasicMaterial;
+      const tex = textureFor(token.imageUrl);
+      if (tex && mat.map !== tex) {
+        mat.map = tex;
+        mat.needsUpdate = true;
+      }
+      entry.position.set(pos.x, pos.y, 0.2);
+      // hidden tokens render at 35% — the GM sees everything (locked decision)
+      (entry.material as THREE.MeshBasicMaterial).opacity = token.hidden ? 0.35 : 1;
+    }
+    for (const [id, mesh] of tokenMeshes) {
+      if (!seen.has(id)) {
+        tokenGroup.remove(mesh);
+        mesh.geometry.dispose();
+        (mesh.material as THREE.Material).dispose();
+        tokenMeshes.delete(id);
+      }
+    }
+  }
+
+  const baseSize = (mesh: THREE.Mesh) =>
+    (mesh.geometry as THREE.PlaneGeometry).parameters.width;
+
+  function rebuild(): void {
+    if (store.map && (mapMesh.geometry as THREE.PlaneGeometry).parameters.width !== store.map.width) {
+      rebuildMapLayers();
+    }
+    rebuildTokens();
+  }
+  const unsubscribe = store.subscribe(rebuild);
+
+  // --- Camera: orthographic, pan/zoom anchored at the cursor --------------
+  let zoom = 1; // css px per map px
+  let targetX = 0;
+  let targetY = 0;
+
+  function applyCamera(): void {
+    const w = canvas.clientWidth || 640;
+    const h = canvas.clientHeight || 480;
+    const hw = w / 2 / zoom;
+    const hh = h / 2 / zoom;
+    camera.left = targetX - hw;
+    camera.right = targetX + hw;
+    camera.top = targetY + hh;
+    camera.bottom = targetY - hh;
+    camera.updateProjectionMatrix();
+  }
+
+  function fitToMap(map: MapConfig): void {
+    const w = canvas.clientWidth || 640;
+    const h = canvas.clientHeight || 480;
+    zoom = Math.min(w / map.width, h / map.height) * 0.95;
+    zoom = Math.max(0.05, Math.min(zoom, 12));
+    targetX = map.width / 2;
+    targetY = map.height / 2;
+    applyCamera();
+  }
+
+  function resize(): void {
     const w = canvas.clientWidth || 640;
     const h = canvas.clientHeight || 480;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(w, h, false);
-    const aspect = w / h;
-    camera.left = -aspect;
-    camera.right = aspect;
-    camera.top = 1;
-    camera.bottom = -1;
-    camera.updateProjectionMatrix();
+    applyCamera();
   }
 
   const observer = new ResizeObserver(resize);
   observer.observe(canvas);
   resize();
+
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const w = canvas.clientWidth || 640;
+      const h = canvas.clientHeight || 480;
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const worldX = targetX + (px - w / 2) / zoom;
+      const worldY = targetY - (py - h / 2) / zoom;
+      zoom = Math.max(0.05, Math.min(12, zoom * Math.exp(-e.deltaY * 0.0015)));
+      targetX = worldX - (px - w / 2) / zoom;
+      targetY = worldY + (py - h / 2) / zoom;
+      applyCamera();
+    },
+    { passive: false },
+  );
+
+  let dragging = false;
+  let lastX = 0;
+  let lastY = 0;
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    dragging = true;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    targetX -= (e.clientX - lastX) / zoom;
+    targetY += (e.clientY - lastY) / zoom;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    applyCamera();
+  });
+  canvas.addEventListener("pointerup", () => {
+    dragging = false;
+  });
 
   renderer.setAnimationLoop(() => {
     renderer.render(scene, camera);
@@ -66,10 +362,18 @@ export function createTabletop(canvas: HTMLCanvasElement): TabletopHandles {
     scene,
     camera,
     dispose() {
+      unsubscribe();
       renderer.setAnimationLoop(null);
       observer.disconnect();
-      quad.geometry.dispose();
-      (quad.material as THREE.Material).dispose();
+      mapMesh.geometry.dispose();
+      gridMesh.geometry.dispose();
+      mapMaterial.dispose();
+      gridMaterial.dispose();
+      for (const [, mesh] of tokenMeshes) {
+        mesh.geometry.dispose();
+        (mesh.material as THREE.Material).dispose();
+      }
+      for (const [, entry] of textures) entry.tex.dispose();
       renderer.dispose();
     },
   };

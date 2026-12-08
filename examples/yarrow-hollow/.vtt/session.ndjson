@@ -1,0 +1,5 @@
+{"seq":0,"ts":1765200000000,"author":"gm","event":{"type":"scene_opened","scene":"yarrow-hollow"}}
+{"seq":1,"ts":1765200001000,"author":"gm","event":{"type":"token_placed","token":"grimm","actor":"grimm-wedge","cell":[2,2],"hidden":false}}
+{"seq":2,"ts":1765200002000,"author":"gm","event":{"type":"token_placed","token":"sentry","actor":"goblin-sentry","cell":[9,5],"hidden":true}}
+{"seq":3,"ts":1765200003000,"author":"gm","event":{"type":"token_moved","token":"grimm","to":[5,7]}}
+{"seq":4,"ts":1765200004000,"author":"gm","event":{"type":"dice_rolled","seed":42,"sides":20,"count":1,"modifier":3}}

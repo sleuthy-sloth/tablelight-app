@@ -257,7 +257,7 @@ impl Actor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Definition {
     Scene(Scene),
     Actor(Actor),

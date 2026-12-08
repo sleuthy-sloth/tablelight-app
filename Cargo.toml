@@ -4,6 +4,7 @@ members = [
     "crates/vtt-core",
     "crates/vtt-host",
     "crates/vtt-signal",
+    "crates/vtt-dev",
 ]
 
 [workspace.package]

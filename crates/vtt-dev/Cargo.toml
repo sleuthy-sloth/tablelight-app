@@ -1,0 +1,17 @@
+[package]
+name = "vtt-dev"
+description = "Temporary dev harness: serves a vault's assets, parsed definitions, and journal state over localhost HTTP so the GM frontend runs before the Tauri shell exists. The only crate that listens on a socket, and it goes away (or shrinks to a test fixture) when Tauri's custom protocol lands — vtt-host stays socket-free."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+serde_json.workspace = true
+vtt-host = { path = "../vtt-host" }
+vtt-core = { path = "../vtt-core" }
+
+[dev-dependencies]
+tempfile = "3"

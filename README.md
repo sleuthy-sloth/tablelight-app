@@ -29,10 +29,10 @@ The full design is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). W
 
 - `crates/vtt-core` — the event-sourced state machine and deterministic dice (blake3-seeded, replay-safe), plus the campaign definition types (scenes, actors). This exact code runs native on the GM and compiles to wasm for player browsers; peers detect desync by comparing a state hash.
 - `crates/vtt-signal` — the minimal WebRTC signaling relay: 6-character room codes, zero persistence, nothing written to disk. Runs on a $4 VPS or a homelab box behind `tailscale funnel`.
-- `packages/render-core` — the shared Three.js renderer both apps build on.
+- `packages/render-core` — the shared Three.js renderer both apps build on: map quad, shader-drawn grid, and token layers are live, with cursor-anchored zoom and pan.
 - `crates/vtt-host` — the vault layer: Obsidian-compatible frontmatter parsing with compiler-style errors, the append-only session journal (replay, snapshots, corrupt-log detection), and the live file watcher that turns external edits into typed events behind a content-hash no-op filter.
 
-What doesn't exist yet: the Tauri desktop shell, the renderer-to-vault hookup, lighting, P2P. The roadmap is honest about the order.
+What doesn't exist yet: the Tauri desktop shell, dynamic lighting + fog rendering, token interaction, P2P. The roadmap is honest about the order.
 
 ## How it fits together
 
@@ -114,6 +114,15 @@ pnpm --filter player dev     # player page → http://localhost:5173
 pnpm --filter gm dev         # GM console frontend
 cargo run -p vtt-signal      # signaling relay → ws://localhost:3001
 ```
+
+### See it running (dev loop)
+
+```bash
+cargo run -p vtt-dev -- examples/yarrow-hollow   # vault dev server → :3100
+pnpm --filter gm dev                             # → http://localhost:5173
+```
+
+The GM page loads the Yarrow Hollow demo scene from `examples/yarrow-hollow/` — checkerboard battlemap, a 70 px grid drawn by the map shader, and two tokens placed by the checked-in session journal (one hidden, rendered at 35% opacity because the GM sees everything). Scroll zooms at the cursor, drag pans. `vtt-dev` is a temporary harness until the Tauri shell replaces it; it traversal-guards every path and parses definitions through the same code the real app will use.
 
 | Path | What |
 |---|---|

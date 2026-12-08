@@ -968,6 +968,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vtt-dev"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vtt-core",
+ "vtt-host",
+]
+
+[[package]]
 name = "vtt-host"
 version = "0.1.0"
 dependencies = [
