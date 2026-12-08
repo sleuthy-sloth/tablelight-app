@@ -3,6 +3,7 @@ import {
   SceneStore,
   createTabletop,
   type TokenSize,
+  type TokenView,
 } from "@gridloom/render-core";
 
 async function getJson<T>(url: string): Promise<T> {
@@ -11,11 +12,31 @@ async function getJson<T>(url: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+function tokensFromState(
+  state: Record<string, any>,
+  actors: Record<string, Record<string, any>>,
+): TokenView[] {
+  const raw: Record<string, any> = state.tokens ?? {};
+  return Object.entries(raw).map(([id, t]) => {
+    const actor = actors[t.actor] ?? {};
+    return {
+      id,
+      actor: t.actor,
+      cell: t.cell,
+      hidden: t.hidden,
+      imageUrl: `/vault/${actor.token ?? ""}`,
+      size: (actor.token_size ?? "medium") as TokenSize,
+    };
+  });
+}
+
 /**
- * Dev wiring: pulls the scene definition, journal state, and actor sheets
- * from the local vtt-dev server (proxied by Vite) and pushes them into the
- * SceneStore. When the Tauri shell lands, this block is replaced by typed
- * IPC through packages/protocol — the SceneStore contract stays.
+ * Dev wiring: pulls the scene definition, journal state, actor sheets and
+ * light fields-of-view from the local vtt-dev server (proxied by Vite).
+ * Token drops POST authoritative TokenMoved events to the journal; a slow
+ * poll picks up any other state change (Obsidian edits, etc.). When the
+ * Tauri shell lands this block becomes typed IPC through packages/protocol
+ * — the SceneStore contract stays.
  */
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -25,8 +46,15 @@ export default function App() {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const store = new SceneStore();
-    const handles = createTabletop(canvas, store);
+    const handles = createTabletop(canvas, store, { draggable: true });
     let cancelled = false;
+    let tokens: TokenView[] = [];
+    let actors: Record<string, Record<string, any>> = {};
+    let lastSeq = -1;
+
+    const setHint = (text: string) => {
+      if (hintRef.current) hintRef.current.textContent = text;
+    };
 
     (async () => {
       try {
@@ -47,39 +75,79 @@ export default function App() {
           height: img.naturalHeight,
         });
 
-        const [state, actors] = await Promise.all([
-          getJson<Record<string, any>>("/api/state"),
-          getJson<Record<string, Record<string, any>>>("/api/actors"),
-        ]);
+        actors = await getJson("/api/actors");
+        const state = await getJson<Record<string, any>>("/api/state");
         if (cancelled) return;
-
-        const rawTokens: Record<string, any> = state.tokens ?? {};
-        const tokens = Object.entries(rawTokens).map(([id, t]) => {
-          const actor = actors[t.actor] ?? {};
-          return {
-            id,
-            actor: t.actor,
-            cell: t.cell,
-            hidden: t.hidden,
-            imageUrl: `/vault/${actor.token ?? ""}`,
-            size: (actor.token_size ?? "medium") as TokenSize,
-          };
-        });
+        lastSeq = state.seq ?? 0;
+        tokens = tokensFromState(state, actors);
         store.setTokens(tokens);
-        if (hintRef.current) {
-          hintRef.current.textContent =
-            "Yarrow Hollow · scroll = zoom · drag = pan · the 35% token is hidden from players";
+
+        if (scene.fog && scene.fog.mode !== "off") {
+          const fovs = await getJson<Array<Record<string, any>>>("/api/visibility");
+          const polygons = fovs
+            .map((f) => f.polygon as [number, number][] | null)
+            .filter((p): p is [number, number][] => Array.isArray(p));
+          store.setFog({ enabled: true, polygons });
         }
+        setHint(
+          "Yarrow Hollow · drag tokens (writes the journal) · scroll zooms · drag pans",
+        );
       } catch {
-        if (hintRef.current) {
-          hintRef.current.textContent =
-            "vault dev server not reachable — run: cargo run -p vtt-dev -- examples/yarrow-hollow";
-        }
+        setHint(
+          "vault dev server not reachable — run: cargo run -p vtt-dev -- examples/yarrow-hollow",
+        );
       }
     })();
 
+    handles.onTokenDrop((tokenId, cell) => {
+      // optimistic — the GM console IS the authority in dev mode
+      tokens = tokens.map((t) => (t.id === tokenId ? { ...t, cell } : t));
+      store.setTokens(tokens);
+      fetch("/api/event", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          author: "gm",
+          event: { type: "token_moved", token: tokenId, to: cell },
+        }),
+      })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(String(res.status));
+          const ack = (await res.json()) as { seq: number };
+          lastSeq = Math.max(lastSeq, ack.seq);
+          setHint(
+            `token ${tokenId} → [${cell[0]}, ${cell[1]}] · journal seq ${ack.seq}`,
+          );
+        })
+        .catch(async () => {
+          // rejected: snap back to what the journal actually says
+          try {
+            const state = await getJson<Record<string, any>>("/api/state");
+            tokens = tokensFromState(state, actors);
+            store.setTokens(tokens);
+            setHint("move rejected — restored from journal");
+          } catch {
+            /* server gone; keep the last view */
+          }
+        });
+    });
+
+    const poll = window.setInterval(async () => {
+      try {
+        const state = await getJson<Record<string, any>>("/api/state");
+        if (state.seq !== lastSeq) {
+          lastSeq = state.seq;
+          tokens = tokensFromState(state, actors);
+          store.setTokens(tokens);
+        }
+      } catch {
+        /* keep the last good view */
+      }
+    }, 2500);
+
     return () => {
       cancelled = true;
+      window.clearInterval(poll);
       handles.dispose();
     };
   }, []);

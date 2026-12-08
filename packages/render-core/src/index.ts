@@ -15,7 +15,8 @@ import * as THREE from "three";
  *   2 tokens                 6 drawing layer (single canvas texture)
  *   3 walls (debug lines)    7 HTML overlay for pings/measurements
  *
- * This file ships layers 0–2 plus pan/zoom; lighting and fog are next.
+ * This file ships layers 0–2, current-visibility fog, and token drag;
+ * soft dynamic lighting and the persistent explored mask are next.
  */
 
 export type GridType = "none" | "square" | "hex-pointy" | "hex-flat";
@@ -32,6 +33,12 @@ export interface MapConfig {
   url: string;
   width: number;
   height: number;
+}
+
+export interface FogState {
+  enabled: boolean;
+  /** Visibility polygons in image-space pixels (y down from image top). */
+  polygons: [number, number][][];
 }
 
 export type TokenSize = "medium" | "large" | "huge" | "gargantuan";
@@ -64,6 +71,7 @@ export class SceneStore {
   map: MapConfig | null = null;
   grid: GridConfig = { type: "none", cell: 0, origin: [0, 0] };
   tokens: TokenView[] = [];
+  fog: FogState = { enabled: false, polygons: [] };
 
   private listeners = new Set<Listener>();
 
@@ -89,6 +97,11 @@ export class SceneStore {
     this.changed();
   }
 
+  setFog(fog: FogState): void {
+    this.fog = fog;
+    this.changed();
+  }
+
   private changed(): void {
     for (const listener of this.listeners) listener();
   }
@@ -98,7 +111,14 @@ export interface TabletopHandles {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
   camera: THREE.OrthographicCamera;
+  /** Fires after a token drag settles on a grid cell (GM interaction). */
+  onTokenDrop(handler: (tokenId: string, cell: [number, number]) => void): void;
   dispose(): void;
+}
+
+export interface TabletopOptions {
+  /** Token dragging is a GM-console capability; players watch. */
+  draggable?: boolean;
 }
 
 // GLSL1-style source compiled by THREE as GLSL3 (its prefix macros map
@@ -126,7 +146,11 @@ const GRID_FRAG = /* glsl */ `
   }
 `;
 
-export function createTabletop(canvas: HTMLCanvasElement, store: SceneStore): TabletopHandles {
+export function createTabletop(
+  canvas: HTMLCanvasElement,
+  store: SceneStore,
+  options: TabletopOptions = {},
+): TabletopHandles {
   const renderer = new THREE.WebGLRenderer({
     canvas,
     antialias: false,
@@ -188,6 +212,61 @@ export function createTabletop(canvas: HTMLCanvasElement, store: SceneStore): Ta
   tokenGroup.renderOrder = 2;
   scene.add(tokenGroup);
   const tokenMeshes = new Map<string, THREE.Mesh>();
+
+  // --- Layer 2.5: fog of war ----------------------------------------------
+  // Rasterized once per change on a Canvas2D (map-pixel resolution), never
+  // per frame: polygons come from the host's CPU sweep, event-driven.
+  const fogCanvas = document.createElement("canvas");
+  const fogTexture = new THREE.CanvasTexture(fogCanvas);
+  fogTexture.colorSpace = THREE.SRGBColorSpace;
+  const fogMaterial = new THREE.MeshBasicMaterial({
+    map: fogTexture,
+    transparent: true,
+    depthWrite: false,
+  });
+  const fogMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), fogMaterial);
+  fogMesh.renderOrder = 3;
+  fogMesh.visible = false;
+  scene.add(fogMesh);
+
+  function rebuildFog(): void {
+    const map = store.map;
+    if (!map || !store.fog.enabled) {
+      fogMesh.visible = false;
+      return;
+    }
+    if (fogCanvas.width !== map.width || fogCanvas.height !== map.height) {
+      fogCanvas.width = map.width;
+      fogCanvas.height = map.height;
+    }
+    const ctx = fogCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, map.width, map.height);
+    ctx.fillStyle = "rgba(2, 3, 6, 0.92)";
+    ctx.fillRect(0, 0, map.width, map.height);
+    // punch the lit polygons out of the darkness
+    ctx.globalCompositeOperation = "destination-out";
+    for (const poly of store.fog.polygons) {
+      const first = poly[0];
+      if (poly.length < 3 || !first) continue;
+      ctx.beginPath();
+      ctx.moveTo(first[0], first[1]);
+      for (let i = 1; i < poly.length; i++) {
+        const pt = poly[i];
+        if (!pt) continue;
+        ctx.lineTo(pt[0], pt[1]);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = "source-over";
+    fogMesh.geometry.dispose();
+    fogMesh.geometry = new THREE.PlaneGeometry(map.width, map.height);
+    fogMesh.position.set(map.width / 2, map.height / 2, 0.3);
+    fogTexture.needsUpdate = true;
+    fogMesh.visible = true;
+  }
 
   function rebuildMapLayers(): void {
     const map = store.map;
@@ -270,6 +349,7 @@ export function createTabletop(canvas: HTMLCanvasElement, store: SceneStore): Ta
       rebuildMapLayers();
     }
     rebuildTokens();
+    rebuildFog();
   }
   const unsubscribe = store.subscribe(rebuild);
 
@@ -334,14 +414,55 @@ export function createTabletop(canvas: HTMLCanvasElement, store: SceneStore): Ta
   let dragging = false;
   let lastX = 0;
   let lastY = 0;
+  let dragTokenId: string | null = null;
+  let dragOffset: { x: number; y: number } | null = null;
+  // ref object, not a plain let: TS narrows a let-null across closures and
+  // calls the handler type `never`
+  const tokenDropRef: {
+    current: ((tokenId: string, cell: [number, number]) => void) | null;
+  } = { current: null };
+  const draggable = options.draggable ?? false;
+
+  function worldAt(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = canvas.getBoundingClientRect();
+    const w = canvas.clientWidth || 640;
+    const h = canvas.clientHeight || 480;
+    return {
+      x: targetX + (clientX - rect.left - w / 2) / zoom,
+      y: targetY - (clientY - rect.top - h / 2) / zoom,
+    };
+  }
+
   canvas.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
+    if (draggable && store.map) {
+      const world = worldAt(e.clientX, e.clientY);
+      // topmost first: insertion order reversed
+      for (const [id, mesh] of [...tokenMeshes.entries()].reverse()) {
+        const size = (mesh.geometry as THREE.PlaneGeometry).parameters.width;
+        if (
+          Math.abs(world.x - mesh.position.x) <= size / 2 &&
+          Math.abs(world.y - mesh.position.y) <= size / 2
+        ) {
+          dragTokenId = id;
+          dragOffset = { x: world.x - mesh.position.x, y: world.y - mesh.position.y };
+          canvas.setPointerCapture(e.pointerId);
+          return; // a token drag wins over panning
+        }
+      }
+    }
     dragging = true;
     lastX = e.clientX;
     lastY = e.clientY;
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener("pointermove", (e) => {
+    if (dragTokenId && dragOffset) {
+      const world = worldAt(e.clientX, e.clientY);
+      const mesh = tokenMeshes.get(dragTokenId);
+      if (mesh) mesh.position.set(world.x - dragOffset.x, world.y - dragOffset.y, 0.2);
+      return;
+    }
     if (!dragging) return;
     targetX -= (e.clientX - lastX) / zoom;
     targetY += (e.clientY - lastY) / zoom;
@@ -350,6 +471,19 @@ export function createTabletop(canvas: HTMLCanvasElement, store: SceneStore): Ta
     applyCamera();
   });
   canvas.addEventListener("pointerup", () => {
+    if (dragTokenId) {
+      const mesh = tokenMeshes.get(dragTokenId);
+      const map = store.map;
+      if (mesh && map && store.grid.cell > 0) {
+        const imgX = mesh.position.x;
+        const imgY = map.height - mesh.position.y; // world → image space
+        const col = Math.floor((imgX - store.grid.origin[0]) / store.grid.cell);
+        const row = Math.floor((imgY - store.grid.origin[1]) / store.grid.cell);
+        tokenDropRef.current?.(dragTokenId, [col, row]);
+      }
+      dragTokenId = null;
+      dragOffset = null;
+    }
     dragging = false;
   });
 
@@ -361,14 +495,20 @@ export function createTabletop(canvas: HTMLCanvasElement, store: SceneStore): Ta
     renderer,
     scene,
     camera,
+    onTokenDrop(handler) {
+      tokenDropRef.current = handler;
+    },
     dispose() {
       unsubscribe();
       renderer.setAnimationLoop(null);
       observer.disconnect();
       mapMesh.geometry.dispose();
       gridMesh.geometry.dispose();
+      fogMesh.geometry.dispose();
       mapMaterial.dispose();
       gridMaterial.dispose();
+      fogMaterial.dispose();
+      fogTexture.dispose();
       for (const [, mesh] of tokenMeshes) {
         mesh.geometry.dispose();
         (mesh.material as THREE.Material).dispose();

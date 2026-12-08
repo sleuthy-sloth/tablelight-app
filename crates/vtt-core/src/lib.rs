@@ -12,6 +12,7 @@
 //!    detected by comparing `state_hash`, not by squinting at behaviour.
 
 pub mod defs;
+pub mod visibility;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -1,11 +1,19 @@
 //! vtt-dev — temporary dev harness.
 //!
 //! Endpoints:
-//! - `GET /health`                      → "ok"
-//! - `GET /vault/<rel path>`            → raw asset bytes (traversal-guarded)
+//! - `GET /health`                       → "ok"
+//! - `GET /vault/<rel path>`             → raw asset bytes (traversal-guarded)
 //! - `GET /api/definition?path=<rel.md>` → parsed + validated definition JSON
-//! - `GET /api/actors`                  → map of actor slug → actor JSON
-//! - `GET /api/state`                   → journal replay → current State JSON
+//! - `GET /api/actors`                   → map of actor slug → actor JSON
+//! - `GET /api/state`                    → journal replay → current State JSON
+//! - `POST /api/event`                   → apply + append `{author, event}` to
+//!   the session journal; returns `{seq, hash}`. This is the authoritative
+//!   write loop the Tauri IPC layer will own.
+//! - `GET /api/visibility`               → per-light visibility polygons for
+//!   the scene (CPU sweep; fog is GM-authoritative state, docs §4).
+//!
+//! Every state read replays the journal file fresh, so external edits land
+//! on the next poll without special casing.
 //!
 //! Usage: `cargo run -p vtt-dev -- <vault-root>` (PORT env overrides 3100).
 
@@ -13,7 +21,7 @@ use axum::{
     extract::{Path as AxPath, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -22,7 +30,8 @@ use std::{
     net::SocketAddr,
     path::{Component, Path, PathBuf},
 };
-use vtt_core::defs::Definition;
+use vtt_core::defs::{Definition, Scene};
+use vtt_core::{state_hash, Event};
 use vtt_host::{journal, vault::parse_definition};
 
 #[derive(Clone)]
@@ -104,6 +113,38 @@ fn find_journal(root: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+/// The scene to work with: `?path=` if given, else the first `Scenes/*.md`.
+fn find_scene(ctx: &Ctx, params: &HashMap<String, String>) -> Result<Scene, Response> {
+    let path = if let Some(rel) = params.get("path") {
+        resolve_safe(&ctx.root, rel).ok_or_else(|| {
+            (StatusCode::NOT_FOUND, format!("no such file: {rel}")).into_response()
+        })?
+    } else {
+        let mut files = Vec::new();
+        collect_markdown(&ctx.root.join("Scenes"), &mut files);
+        files
+            .into_iter()
+            .next()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "no Scenes/*.md in vault").into_response())?
+    };
+    let rel = path
+        .strip_prefix(&ctx.root)
+        .unwrap_or(&path)
+        .to_string_lossy()
+        .into_owned();
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+    match parse_definition(&text, &rel) {
+        Ok(Definition::Scene(scene)) => Ok(scene),
+        Ok(_) => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{rel} is not a scene"),
+        )
+            .into_response()),
+        Err(e) => Err((StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()),
+    }
+}
+
 async fn serve_file(State(ctx): State<Ctx>, AxPath(rel): AxPath<String>) -> Response {
     match resolve_safe(&ctx.root, &rel) {
         Some(file) => match std::fs::read(&file) {
@@ -174,6 +215,54 @@ async fn api_state(State(ctx): State<Ctx>) -> Response {
     }
 }
 
+/// The authoritative write loop. Applies through vtt-core first — an event
+/// any peer would reject never touches the journal.
+async fn api_event(State(ctx): State<Ctx>, Json(body): Json<Value>) -> Response {
+    let author = body.get("author").and_then(|v| v.as_str()).unwrap_or("gm");
+    let Some(event_value) = body.get("event") else {
+        return (StatusCode::BAD_REQUEST, "missing `event`").into_response();
+    };
+    let event: Event = match serde_json::from_value(event_value.clone()) {
+        Ok(event) => event,
+        Err(e) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("unknown event: {e}"),
+            )
+                .into_response()
+        }
+    };
+
+    let path = find_journal(&ctx.root)
+        .unwrap_or_else(|| ctx.root.join(".vtt").join("session.ndjson"));
+    let (mut journal, mut state) = match journal::Journal::open(&path) {
+        Ok(opened) => opened,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let seq = match journal.append(&mut state, author, &event) {
+        Ok(seq) => seq,
+        Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
+    };
+    if let Err(e) = journal.sync() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Json(json!({ "seq": seq, "hash": state_hash(&state) })).into_response()
+}
+
+async fn api_visibility(
+    State(ctx): State<Ctx>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let scene = match find_scene(&ctx, &params) {
+        Ok(scene) => scene,
+        Err(response) => return response,
+    };
+    match serde_json::to_value(vtt_core::visibility::scene_light_fov(&scene)) {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let root = std::env::args()
@@ -194,6 +283,8 @@ async fn main() {
         .route("/api/definition", get(api_definition))
         .route("/api/actors", get(api_actors))
         .route("/api/state", get(api_state))
+        .route("/api/event", post(api_event))
+        .route("/api/visibility", get(api_visibility))
         .with_state(Ctx { root: root.clone() });
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -260,5 +351,18 @@ mod tests {
 
         std::fs::write(vtt.join("session.ndjson"), "").unwrap();
         assert_eq!(find_journal(dir.path()).unwrap(), vtt.join("session.ndjson"));
+    }
+
+    #[test]
+    fn events_parse_from_envelope_json() {
+        let body: Value = serde_json::json!({
+            "author": "gm",
+            "event": { "type": "token_moved", "token": "grimm", "to": [5, 7] }
+        });
+        let event: Event = serde_json::from_value(body["event"].clone()).unwrap();
+        assert_eq!(event, Event::TokenMoved { token: "grimm".into(), to: (5, 7) });
+
+        let garbage: Value = serde_json::json!({ "type": "summon_dragon" });
+        assert!(serde_json::from_value::<Event>(garbage).is_err());
     }
 }

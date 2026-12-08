@@ -122,11 +122,11 @@ cargo run -p vtt-dev -- examples/yarrow-hollow   # vault dev server → :3100
 pnpm --filter gm dev                             # → http://localhost:5173
 ```
 
-The GM page loads the Yarrow Hollow demo scene from `examples/yarrow-hollow/` — checkerboard battlemap, a 70 px grid drawn by the map shader, and two tokens placed by the checked-in session journal (one hidden, rendered at 35% opacity because the GM sees everything). Scroll zooms at the cursor, drag pans. `vtt-dev` is a temporary harness until the Tauri shell replaces it; it traversal-guards every path and parses definitions through the same code the real app will use.
+The GM page loads the Yarrow Hollow demo scene from `examples/yarrow-hollow/` — checkerboard battlemap, a 70 px grid drawn by the map shader, two tokens placed by the checked-in session journal (one hidden, rendered at 35% opacity because the GM sees everything), and fog of war computed from the scene's walls + torch (CPU visibility sweep in `vtt-core`, rasterized event-side in the renderer). **Drag a token** — the drop POSTs an authoritative `TokenMoved` event that appends to the journal, and the state hash comes back in the ack. Demo sessions mutate `examples/yarrow-hollow/.vtt/session.ndjson`; `git restore` that file to reset the demo. `vtt-dev` is a temporary harness until the Tauri shell replaces it; it traversal-guards every path and parses definitions through the same code the real app will use.
 
 | Path | What |
 |---|---|
-| `crates/vtt-core` | Pure domain: events, `apply`, dice, (soon: visibility). Compiles to wasm |
+| `crates/vtt-core` | Pure domain: events, `apply`, dice, definitions, visibility sweep. Compiles to wasm |
 | `crates/vtt-host` | Tauri backend: vault IO, watcher, asset pipeline, event log |
 | `crates/vtt-signal` | Signaling relay (axum, one file, no state) |
 | `apps/gm` | GM console — React + Vite (Tauri shell is a Phase 1 task, see its README) |

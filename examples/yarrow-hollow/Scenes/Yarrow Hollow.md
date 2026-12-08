@@ -21,7 +21,7 @@ lights:
     intensity: 0.85
     flicker: true
 fog:
-  mode: off
+  mode: revealed
 ---
 # Yarrow Hollow
 
