@@ -11,6 +11,8 @@
 //!    wasm, and what the replay tests run. Divergence between peers is
 //!    detected by comparing `state_hash`, not by squinting at behaviour.
 
+pub mod defs;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

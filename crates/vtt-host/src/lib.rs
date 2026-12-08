@@ -8,9 +8,18 @@
 //! real WebRTC stack; the host hands event envelopes to the TS layer and
 //! receives them back. One protocol implementation, not two.
 //!
-//! Current contents: the path classifier the watcher will run on every fs
-//! event. It is the reason external edits (Obsidian, VS Code, a sync client)
-//! can be routed correctly without re-parsing the whole vault.
+//! Modules:
+//! - [`error`] — human-readable host errors
+//! - [`vault`] — frontmatter splitting + definition parsing/validation
+//! - [`journal`] — the append-only event log, replay, snapshots
+//! - [`watcher`] — external-edit detection → typed `VaultEvent`s
+
+pub mod error;
+pub mod journal;
+pub mod vault;
+pub mod watcher;
+
+pub use error::{HostError, Result};
 
 use std::path::Path;
 

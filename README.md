@@ -27,12 +27,12 @@ Gridloom exists because three things I want have never shipped in the same app:
 
 The full design is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). What exists today:
 
-- `crates/vtt-core` — the event-sourced state machine and deterministic dice (blake3-seeded, replay-safe). This exact code runs native on the GM and compiles to wasm for player browsers; peers detect desync by comparing a state hash.
+- `crates/vtt-core` — the event-sourced state machine and deterministic dice (blake3-seeded, replay-safe), plus the campaign definition types (scenes, actors). This exact code runs native on the GM and compiles to wasm for player browsers; peers detect desync by comparing a state hash.
 - `crates/vtt-signal` — the minimal WebRTC signaling relay: 6-character room codes, zero persistence, nothing written to disk. Runs on a $4 VPS or a homelab box behind `tailscale funnel`.
 - `packages/render-core` — the shared Three.js renderer both apps build on.
-- `crates/vtt-host` — vault path classification: the foundation the file watcher routes external edits through.
+- `crates/vtt-host` — the vault layer: Obsidian-compatible frontmatter parsing with compiler-style errors, the append-only session journal (replay, snapshots, corrupt-log detection), and the live file watcher that turns external edits into typed events behind a content-hash no-op filter.
 
-What doesn't exist yet: the Tauri desktop shell, vault IO, lighting, P2P. The roadmap is honest about the order.
+What doesn't exist yet: the Tauri desktop shell, the renderer-to-vault hookup, lighting, P2P. The roadmap is honest about the order.
 
 ## How it fits together
 

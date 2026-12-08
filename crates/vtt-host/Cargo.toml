@@ -7,3 +7,19 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+vtt-core = { path = "../vtt-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+# NOTE: serde_yaml is archived upstream; API is frozen and stable. Swap to a
+# maintained fork when one matures (candidates evaluated 2026-12: none with
+# an API as drop-in as this one).
+serde_yaml = "0.9"
+# notify comes in via notify-debouncer-full's re-export — using the crate
+# directly too risks two notify versions in the graph (verified: that
+# breaks the Watcher trait bounds with confusing errors).
+notify-debouncer-full = "0.5"
+
+[dev-dependencies]
+tempfile = "3"
