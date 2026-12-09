@@ -22,6 +22,7 @@ pub mod vault;
 pub mod watcher;
 
 pub use error::{HostError, Result};
+pub use watcher::VaultEvent;
 
 use std::path::Path;
 

@@ -16,6 +16,13 @@
 //! truncated to the last good newline, and the recovery is reported to
 //! the caller. Corruption anywhere else, or a complete-but-garbage line,
 //! still refuses the file: that is not a torn write, that is damage.
+//!
+//! Snapshots (H3): a snapshot is a derived cache — the state produced by
+//! the journal's first N envelopes plus a blake3 digest of exactly those
+//! bytes. Open verifies the digest against a prefix of the log before
+//! trusting it; a snapshot that does not match the journal (a rolled-back
+//! or replaced log) is discarded and the log replays in full. The journal
+//! is the save file; the snapshot only buys back the `apply` work.
 
 use crate::{HostError, Result};
 use serde::{Deserialize, Serialize};
@@ -33,40 +40,64 @@ pub struct Envelope {
     pub event: Event,
 }
 
+/// A verified accelerator over the journal (H3). `journal_digest` is the
+/// blake3 hex of the journal bytes covering envelopes `0..seq` — the
+/// proof that this snapshot is a prefix of THIS log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub seq: u64,
+    pub journal_digest: String,
+    pub state: State,
+}
+
+/// Snapshot location: beside the journal (D-3's one fixed place).
+pub fn snapshot_path(journal_path: &Path) -> PathBuf {
+    journal_path.with_file_name("snapshot.json")
+}
+
 #[derive(Debug)]
 pub struct Journal {
     path: PathBuf,
     next_seq: u64,
     file: std::fs::File,
+    /// Running blake3 over every byte appended since open (the whole file
+    /// is hashed at open). This is what snapshots are written from, so a
+    /// later open can verify them without trusting metadata.
+    digest: blake3::Hasher,
 }
 
 /// What `Journal::open` found. `recovered_backup` is set when a torn final
 /// line was repaired; the UI reports it once, plainly, and keeps the file.
+/// `snapshot_used` says the state came from a verified snapshot, not a
+/// full replay.
 #[derive(Debug)]
 pub struct Opened {
     pub journal: Journal,
     pub state: State,
     pub recovered_backup: Option<PathBuf>,
+    pub snapshot_used: bool,
 }
 
 impl Journal {
     /// Opens (creating if needed), repairs a torn tail, and replays the
-    /// existing log.
+    /// log — from a verified snapshot when one applies.
     pub fn open(path: &Path) -> Result<Opened> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let recovered_backup = recover_torn_tail(path)?;
-        let (state, _) = replay(path)?;
+        let snapshot = load_snapshot(&snapshot_path(path)).ok();
+        let (state, snapshot_used, digest) = replay_snapshot_first(path, snapshot)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
         let next_seq = state.seq;
         Ok(Opened {
-            journal: Journal { path: path.to_path_buf(), next_seq, file },
+            journal: Journal { path: path.to_path_buf(), next_seq, file, digest },
             state,
             recovered_backup,
+            snapshot_used,
         })
     }
 
@@ -86,6 +117,7 @@ impl Journal {
         self.file.write_all(line.as_bytes())?;
         self.file.flush()?;
         self.file.sync_data()?;
+        self.digest.update(line.as_bytes());
         self.next_seq += 1;
         Ok(envelope.seq)
     }
@@ -99,6 +131,12 @@ impl Journal {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// blake3 hex of every journal byte written so far — the value a
+    /// snapshot at the current seq must carry to be verifiable later.
+    pub fn digest_hex(&self) -> String {
+        self.digest.clone().finalize().to_string()
     }
 }
 
@@ -153,22 +191,43 @@ pub fn recover_torn_tail(path: &Path) -> Result<Option<PathBuf>> {
 
 /// Rebuild state from a journal file. Returns the state and the number of
 /// applied events. Rejects seq gaps and events that fail to apply.
+/// The reference replay — no snapshot consulted.
 pub fn replay(path: &Path) -> Result<(State, usize)> {
-    let mut state = State::default();
+    let lines = journal_lines(path)?;
+    let (state, applied, _) = apply_pass(&lines, State::default(), None)?;
+    Ok((state, applied))
+}
+
+fn journal_lines(path: &Path) -> Result<Vec<String>> {
     if !path.exists() {
-        return Ok((state, 0));
+        return Ok(Vec::new());
     }
     let raw = std::fs::read_to_string(path)?;
+    Ok(raw.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect())
+}
+
+/// The one apply path. `skip_below` folds a snapshot in: envelopes below
+/// that seq are hashed (not applied) because the snapshot state already
+/// contains them. Every line — skipped or applied — feeds the running
+/// digest, so the returned hasher covers the whole file.
+fn apply_pass(
+    lines: &[String],
+    mut state: State,
+    skip_below: Option<u64>,
+) -> Result<(State, usize, blake3::Hasher)> {
+    let mut hasher = blake3::Hasher::new();
     let mut applied = 0usize;
-    for (idx, line) in raw.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
+    for (idx, line) in lines.iter().enumerate() {
         let line_no = idx + 1;
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
         let envelope: Envelope = serde_json::from_str(line).map_err(|e| HostError::CorruptJournal {
             seq: state.seq,
             why: format!("line {line_no} is not a valid envelope: {e}"),
         })?;
+        if envelope.seq < skip_below.unwrap_or(0) {
+            continue;
+        }
         if envelope.seq != state.seq {
             return Err(HostError::CorruptJournal {
                 seq: envelope.seq,
@@ -184,13 +243,68 @@ pub fn replay(path: &Path) -> Result<(State, usize)> {
         })?;
         applied += 1;
     }
-    Ok((state, applied))
+    Ok((state, applied, hasher))
+}
+
+/// Replay, starting from a snapshot when one is verifiably a prefix of
+/// this log (H3). The snapshot is trusted only if the journal bytes for
+/// envelopes `0..snap.seq` hash to `snap.journal_digest` AND the log
+/// actually reaches that boundary (all prefix lines present, plus a line
+/// at `snap.seq`, or the log ends exactly there). Anything else — a
+/// rolled-back or replaced journal — discards the snapshot and replays
+/// in full: the journal is the save file, the snapshot is a cache.
+///
+/// Returns (state, snapshot_used, running digest of the whole file).
+fn replay_snapshot_first(
+    path: &Path,
+    snapshot: Option<Snapshot>,
+) -> Result<(State, bool, blake3::Hasher)> {
+    let lines = journal_lines(path)?;
+    let Some(snap) = &snapshot else {
+        let (state, _, hasher) = apply_pass(&lines, State::default(), None)?;
+        return Ok((state, false, hasher));
+    };
+
+    // Verify: hash the prefix (envelopes with seq < snap.seq) and check
+    // the boundary really exists in this log. No `apply` happens here.
+    let mut prefix = blake3::Hasher::new();
+    let mut boundary_reached = false;
+    for line in &lines {
+        let env: Envelope = serde_json::from_str(line).map_err(|e| {
+            HostError::CorruptJournal {
+                seq: 0,
+                why: format!("line is not a valid envelope: {e}"),
+            }
+        })?;
+        if env.seq < snap.seq {
+            prefix.update(line.as_bytes());
+            prefix.update(b"\n");
+        } else if env.seq == snap.seq {
+            boundary_reached = true;
+            break;
+        } else {
+            // a line past the boundary under a short prefix: the log does
+            // not match the snapshot's claim
+            break;
+        }
+    }
+    let prefix_complete = boundary_reached || lines.len() as u64 == snap.seq;
+    let digest_matches = prefix.clone().finalize().to_string() == snap.journal_digest;
+
+    if prefix_complete && digest_matches {
+        let (state, _, hasher) = apply_pass(&lines, snap.state.clone(), Some(snap.seq))?;
+        return Ok((state, true, hasher));
+    }
+
+    // Stale or forged snapshot: the log is the truth.
+    let (state, _, hasher) = apply_pass(&lines, State::default(), None)?;
+    Ok((state, false, hasher))
 }
 
 /// Snapshot write, atomic per D3: temp file in the same directory, fsync,
 /// rename over the target. A crash mid-write leaves a `.tmp-*` file that
 /// no reader ever opens; the previous snapshot stays intact.
-pub fn write_snapshot(path: &Path, state: &State) -> Result<()> {
+pub fn write_snapshot(path: &Path, state: &State, journal_digest: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -199,16 +313,21 @@ pub fn write_snapshot(path: &Path, state: &State) -> Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "snapshot.json".into());
     let tmp = path.with_file_name(format!("{stem}.tmp-{}", std::process::id()));
+    let snapshot = Snapshot {
+        seq: state.seq,
+        journal_digest: journal_digest.to_string(),
+        state: state.clone(),
+    };
     {
         let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&serde_json::to_vec(state)?)?;
+        file.write_all(&serde_json::to_vec(&snapshot)?)?;
         file.sync_data()?;
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
-pub fn load_snapshot(path: &Path) -> Result<State> {
+pub fn load_snapshot(path: &Path) -> Result<Snapshot> {
     let raw = std::fs::read(path)?;
     Ok(serde_json::from_slice(&raw)?)
 }
@@ -437,8 +556,10 @@ mod tests {
         )
         .unwrap();
 
-        write_snapshot(&snap, &opened.state).unwrap();
-        assert_eq!(load_snapshot(&snap).unwrap(), opened.state);
+        write_snapshot(&snap, &opened.state, &opened.journal.digest_hex()).unwrap();
+        let loaded = load_snapshot(&snap).unwrap();
+        assert_eq!(loaded.state, opened.state);
+        assert_eq!(loaded.seq, opened.state.seq);
 
         // this process's own temp file is consumed by the rename; a crashed
         // writer's temp file may remain — no reader ever opens it, which is
@@ -450,8 +571,134 @@ mod tests {
         assert!(!own_tmp.exists(), "this write's temp file was renamed away");
         assert_eq!(
             load_snapshot(&snap).unwrap(),
-            opened.state,
+            loaded,
             "a stale temp file never affects the loaded snapshot"
+        );
+    }
+
+    // -- snapshot-first replay (H3) ------------------------------------------
+
+    fn n_dice_events(n: usize) -> Vec<Event> {
+        (0..n as u64)
+            .map(|i| Event::DiceRolled { seed: i, sides: 6, count: 1, modifier: 0 })
+            .collect()
+    }
+
+    /// Write `n` events to `path` with NO snapshot policy (raw journal).
+    fn write_n_events(path: &Path, n: usize) -> State {
+        let mut opened = Journal::open(path).unwrap();
+        for event in n_dice_events(n) {
+            opened.journal.append(&mut opened.state, "gm", &event).unwrap();
+        }
+        opened.state
+    }
+
+    #[test]
+    fn a_verified_snapshot_reopens_without_replaying_from_zero() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("session.ndjson");
+
+        // 600 events; a valid snapshot at 600 written by hand with the
+        // matching digest (the Session policy does the same at multiples
+        // of 500 — its boundary case is covered by the session test)
+        write_n_events(&path, 600);
+        {
+            let opened = Journal::open(&path).unwrap();
+            write_snapshot(&snapshot_path(&path), &opened.state, &opened.journal.digest_hex())
+                .unwrap();
+        }
+
+        let opened = Journal::open(&path).unwrap();
+        assert!(opened.snapshot_used, "the verified snapshot was used");
+        assert_eq!(opened.state.seq, 600);
+        let (full, _) = replay(&path).unwrap();
+        assert_eq!(full, opened.state, "snapshot-first == full replay");
+    }
+
+    #[test]
+    fn a_rolled_back_journal_discards_the_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("session.ndjson");
+        write_n_events(&path, 600);
+        write_snapshot(
+            &snapshot_path(&path),
+            // a snapshot claiming 500 lines, with the digest of 600 lines —
+            // which can never verify against a prefix of 500 lines
+            &{
+                let (state, _) = replay(&path).unwrap();
+                state
+            },
+            "not-even-a-real-digest",
+        )
+        .unwrap();
+
+        // git-restore simulation: the journal rolls back to 100 lines
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let restored: String = raw.lines().take(100).collect::<Vec<_>>().join("\n") + "\n";
+        std::fs::write(&path, restored).unwrap();
+
+        let mut opened = Journal::open(&path).unwrap();
+        assert!(!opened.snapshot_used, "a stale snapshot is discarded");
+        assert_eq!(opened.state.seq, 100, "the log is the truth");
+        opened
+            .journal
+            .append(
+                &mut opened.state,
+                "gm",
+                &Event::DiceRolled { seed: 99, sides: 6, count: 1, modifier: 0 },
+            )
+            .unwrap();
+        assert_eq!(opened.state.seq, 101, "appends continue from the log");
+        let (replayed, applied) = replay(&path).unwrap();
+        assert_eq!(applied, 101, "the log stays contiguous");
+        assert_eq!(replayed, opened.state);
+    }
+
+    #[test]
+    fn a_corrupt_or_missing_snapshot_replays_in_full() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("session.ndjson");
+        write_n_events(&path, 5);
+
+        // corrupt snapshot bytes are treated as absent
+        std::fs::write(snapshot_path(&path), b"{not json").unwrap();
+        let opened = Journal::open(&path).unwrap();
+        assert!(!opened.snapshot_used);
+        assert_eq!(opened.state.seq, 5);
+
+        // a snapshot for a journal that never got those events: full replay
+        let fresh = dir.path().join("fresh.ndjson");
+        std::fs::write(
+            snapshot_path(&fresh),
+            serde_json::to_vec(&Snapshot {
+                seq: 9,
+                journal_digest: "whatever".into(),
+                state: State::default(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let opened = Journal::open(&fresh).unwrap();
+        assert!(!opened.snapshot_used, "no log to verify against");
+        assert_eq!(opened.state.seq, 0);
+    }
+
+    #[test]
+    fn the_running_digest_covers_the_whole_log() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("session.ndjson");
+        write_n_events(&path, 3);
+
+        let opened = Journal::open(&path).unwrap();
+        let mut expected = blake3::Hasher::new();
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            expected.update(line.as_bytes());
+            expected.update(b"\n");
+        }
+        assert_eq!(
+            opened.journal.digest_hex(),
+            expected.finalize().to_string(),
+            "the running digest is the file's blake3"
         );
     }
 

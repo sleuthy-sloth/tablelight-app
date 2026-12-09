@@ -8,51 +8,61 @@
 //! - `GET /health`                       → "ok"
 //! - `GET /vault/<rel path>`             → raw asset bytes (traversal-guarded)
 //! - `GET /api/definition?path=<rel.md>` → parsed + validated definition JSON
-//! - `GET /api/actors`                   → map of actor id → actor JSON
-//! - `GET /api/state`                    → journal replay → current State JSON
+//! - `GET /api/actors`                   → map of actor id → actor JSON,
+//!   served from the watcher-maintained index (D7)
+//! - `GET /api/state`                    → current State from the Session's
+//!   memory — no replay; refreshes from disk if the journal was replaced
 //! - `POST /api/event`                   → validate against the vault, apply,
 //!   append; returns `{seq, hash}`. The authoritative write loop. Writers
 //!   serialise through one `Mutex<Session>` (H3) so two racing requests can
 //!   never assign the same sequence number.
+//! - `GET /api/events`                   → SSE push of vault events — the
+//!   frontend's poll replacement (D7)
 //! - `GET /api/visibility`               → per-light visibility polygons for
 //!   the scene (CPU sweep; fog is GM-authoritative state, docs §4).
-//!
-//! Reads still replay the journal fresh, so external edits land on the
-//! next poll; wave 2 serves them from the snapshot-backed Session and
-//! retires the poll (D7).
 //!
 //! Usage: `cargo run -p vtt-dev -- <vault-root>` (PORT env overrides 3100).
 
 use axum::{
     extract::{Path as AxPath, Query, State},
     http::{header, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
+    convert::Infallible,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
 use vtt_core::defs::{Definition, Scene};
 use vtt_core::{state_hash, Event};
 use vtt_host::{
-    journal,
     session::Session,
     vault::{parse_definition, resolve, validate_event, Vault},
-    HostError,
+    HostError, VaultEvent,
 };
 
 #[derive(Clone)]
 struct Ctx {
     root: PathBuf,
-    /// The single writer (H3): opened lazily on the first write, then kept
-    /// for the process lifetime. Sequence numbers are assigned inside this
-    /// lock, so two concurrent POSTs can never collide.
-    session: Arc<Mutex<Option<Session>>>,
+    /// The single writer (H3): opened once at startup and kept for the
+    /// process lifetime. Reads serve its memory; writes assign sequence
+    /// numbers inside this lock.
+    session: Arc<Mutex<Session>>,
+    /// The watcher-maintained vault index. Readers take the Arc and never
+    /// block the scanner; the scanner swaps the whole Arc (D7).
+    index: Arc<RwLock<Arc<Vault>>>,
+    /// Fan-out of watcher events to SSE subscribers.
+    events: tokio::sync::broadcast::Sender<VaultEvent>,
 }
 
 fn mime_for(path: &Path) -> &'static str {
@@ -86,9 +96,9 @@ fn unprocessable(e: impl std::fmt::Display) -> Response {
 fn scene_from_params(root: &Path, params: &HashMap<String, String>) -> Result<Scene, Response> {
     match params.get("path") {
         Some(rel) => {
-            let file =
-                resolve(root, rel)
-                    .ok_or_else(|| (StatusCode::NOT_FOUND, format!("no such file: {rel}")).into_response())?;
+            let file = resolve(root, rel).ok_or_else(|| {
+                (StatusCode::NOT_FOUND, format!("no such file: {rel}")).into_response()
+            })?;
             let text = std::fs::read_to_string(&file).map_err(internal)?;
             let rel_display = file
                 .strip_prefix(root)
@@ -149,10 +159,7 @@ async fn api_definition(
 }
 
 async fn api_actors(State(ctx): State<Ctx>) -> Response {
-    let vault = match Vault::open(&ctx.root) {
-        Ok(vault) => vault,
-        Err(e) => return internal(e),
-    };
+    let vault = Arc::clone(&*ctx.index.read().expect("index lock poisoned"));
     for problem in &vault.problems {
         eprintln!("vault problem: {}: {}", problem.path.display(), problem.why);
     }
@@ -167,18 +174,25 @@ async fn api_actors(State(ctx): State<Ctx>) -> Response {
 }
 
 async fn api_state(State(ctx): State<Ctx>) -> Response {
-    match journal::replay(&Vault::journal_path(&ctx.root)) {
-        Ok((state, _)) => match serde_json::to_value(&state) {
-            Ok(value) => Json(value).into_response(),
-            Err(e) => internal(e),
-        },
+    let mut guard = match ctx.session.lock() {
+        Ok(guard) => guard,
+        Err(_) => return internal("session lock poisoned"),
+    };
+    // stay honest about external journal changes (a git restore) — one
+    // stat on the common path
+    if let Err(e) = guard.refresh_if_externally_changed() {
+        return internal(e);
+    }
+    match serde_json::to_value(guard.state()) {
+        Ok(value) => Json(value).into_response(),
         Err(e) => internal(e),
     }
 }
 
-/// The authoritative write loop. Validates against a freshly scanned vault
-/// (an actor deleted in Obsidian a second ago is already unplaceable — D14),
-/// then applies through vtt-core and appends through the single writer.
+/// The authoritative write loop. Validates against the watcher-maintained
+/// index (an actor deleted in Obsidian is unplaceable within the watcher's
+/// debounce — D14), then applies through vtt-core and appends through the
+/// single writer.
 async fn api_event(State(ctx): State<Ctx>, Json(body): Json<Value>) -> Response {
     let author = body.get("author").and_then(|v| v.as_str()).unwrap_or("gm");
     let Some(event_value) = body.get("event") else {
@@ -189,34 +203,15 @@ async fn api_event(State(ctx): State<Ctx>, Json(body): Json<Value>) -> Response 
         Err(e) => return unprocessable(format!("unknown event: {e}")),
     };
 
-    let vault = match Vault::open(&ctx.root) {
-        Ok(vault) => vault,
-        Err(e) => return internal(e),
-    };
-
+    let vault = Arc::clone(&*ctx.index.read().expect("index lock poisoned"));
     let mut guard = match ctx.session.lock() {
         Ok(guard) => guard,
         Err(_) => return internal("session writer lock poisoned"),
     };
-    if guard.is_none() {
-        let opened = match Session::open(&Vault::journal_path(&ctx.root)) {
-            Ok(opened) => opened,
-            Err(e) => return internal(e),
-        };
-        if let Some(backup) = &opened.recovered_backup {
-            eprintln!(
-                "journal recovered: a torn final line was repaired; the pre-repair copy is at {}",
-                backup.display()
-            );
-        }
-        *guard = Some(opened.session);
-    }
-    let session = guard.as_mut().unwrap();
-
-    if let Err(why) = validate_event(&vault, session.state(), &event) {
+    if let Err(why) = validate_event(&vault, guard.state(), &event) {
         return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
     }
-    let seq = match session.append(author, &event) {
+    let seq = match guard.append(author, &event) {
         Ok(seq) => seq,
         // an event the state machine rejects is the caller's mistake
         Err(HostError::Apply(e)) => return unprocessable(e),
@@ -225,8 +220,47 @@ async fn api_event(State(ctx): State<Ctx>, Json(body): Json<Value>) -> Response 
 
     // one writer owns the state: the ack's hash comes from the same state
     // the append just advanced — no re-replay
-    let hash = state_hash(session.state());
+    let hash = state_hash(guard.state());
     Json(json!({ "seq": seq, "hash": hash })).into_response()
+}
+
+/// SSE push of vault events (D7): the frontend subscribes once instead of
+/// polling. The Tauri shell replaces this endpoint with typed IPC.
+async fn api_events(
+    State(ctx): State<Ctx>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, Infallible>>> {
+    let rx = ctx.events.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(event) => {
+            let data = serde_json::to_string(&event_json(&event)).unwrap_or_default();
+            Some(Ok(SseEvent::default().event("vault").data(data)))
+        }
+        // lagged subscriber: skip what was missed; the next event carries
+        // the viewer forward
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+fn event_json(event: &VaultEvent) -> Value {
+    match event {
+        VaultEvent::DefinitionUpdated { path, definition } => {
+            let (id, name) = match definition {
+                Definition::Scene(s) => (s.id.as_str(), s.name.as_str()),
+                Definition::Actor(a) => (a.id.as_str(), a.name.as_str()),
+            };
+            json!({ "kind": "definition_updated", "path": path, "id": id, "name": name })
+        }
+        VaultEvent::DefinitionInvalid { path, why } => {
+            json!({ "kind": "definition_invalid", "path": path, "why": why })
+        }
+        VaultEvent::DefinitionRemoved { path } => {
+            json!({ "kind": "definition_removed", "path": path })
+        }
+        VaultEvent::AssetChanged { path, hash } => {
+            json!({ "kind": "asset_changed", "path": path, "hash": hash })
+        }
+    }
 }
 
 async fn api_visibility(
@@ -257,6 +291,62 @@ async fn main() {
         .and_then(|p| p.parse().ok())
         .unwrap_or(3100);
 
+    // the single writer, opened once at startup: recovery and the
+    // snapshot fast-path are reported here, where the GM reads them
+    let opened = match Session::open(&Vault::journal_path(&root)) {
+        Ok(opened) => opened,
+        Err(e) => panic!("journal: {e}"),
+    };
+    if let Some(backup) = &opened.recovered_backup {
+        eprintln!(
+            "journal recovered: a torn final line was repaired; the pre-repair copy is at {}",
+            backup.display()
+        );
+    }
+    if opened.snapshot_used {
+        eprintln!(
+            "state loaded from verified snapshot (seq {})",
+            opened.session.state().seq
+        );
+    }
+    let session = Arc::new(Mutex::new(opened.session));
+
+    let (events_tx, _) = tokio::sync::broadcast::channel::<VaultEvent>(64);
+
+    // the watcher (D7): OS events → broadcast to SSE subscribers, plus a
+    // full rescan swapped into the shared index. Dev-scale scans are
+    // milliseconds; the Tauri shell will do incremental refresh instead.
+    let watcher = match vtt_host::watcher::VaultWatcher::start(&root) {
+        Ok(w) => w,
+        Err(e) => panic!("watcher: {e}"),
+    };
+    let btx = events_tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(event) = watcher.events().recv() {
+            let _ = btx.send(event);
+        }
+    });
+    let index = Arc::new(RwLock::new(Arc::new(
+        Vault::open(&root).expect("initial vault scan"),
+    )));
+    let index_writer = Arc::clone(&index);
+    let refresh_root = root.clone();
+    let mut refresh_rx = events_tx.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match refresh_rx.recv().await {
+                Ok(_event) => match Vault::open(&refresh_root) {
+                    Ok(fresh) => {
+                        *index_writer.write().expect("index lock poisoned") = Arc::new(fresh);
+                    }
+                    Err(e) => eprintln!("rescan failed (index unchanged): {e}"),
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break, // channel closed = shutting down
+            }
+        }
+    });
+
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/vault/{*path}", get(serve_file))
@@ -264,10 +354,13 @@ async fn main() {
         .route("/api/actors", get(api_actors))
         .route("/api/state", get(api_state))
         .route("/api/event", post(api_event))
+        .route("/api/events", get(api_events))
         .route("/api/visibility", get(api_visibility))
         .with_state(Ctx {
             root: root.clone(),
-            session: Arc::new(Mutex::new(None)),
+            session,
+            index,
+            events: events_tx,
         });
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -275,7 +368,7 @@ async fn main() {
         .await
         .expect("failed to bind dev server port");
     println!(
-        "vtt-dev serving {:?} on http://{addr}  (/api/* + /vault/*)",
+        "vtt-dev serving {:?} on http://{addr}  (/api/* + /vault/*; SSE at /api/events)",
         root
     );
     axum::serve(listener, app).await.expect("server error");
@@ -307,5 +400,41 @@ mod tests {
 
         let garbage: Value = serde_json::json!({ "type": "summon_dragon" });
         assert!(serde_json::from_value::<Event>(garbage).is_err());
+    }
+
+    #[test]
+    fn event_json_names_the_definition() {
+        use vtt_core::defs::{Actor, ActorCore, ActorKind, TokenSize, Vision, VisionMode};
+        let actor = Actor {
+            id: "grimm-wedge".into(),
+            schema: 1,
+            name: "Grimm Wedge".into(),
+            kind: ActorKind::Pc,
+            token: "t.png".into(),
+            token_size: TokenSize::Medium,
+            core: ActorCore {
+                hp: 1,
+                max_hp: 1,
+                ac: 10,
+                speed: 30,
+                vision: Vision { range: 6, mode: VisionMode::Normal, tint: None },
+            },
+            system: None,
+            conditions: vec![],
+        };
+        let json = event_json(&VaultEvent::DefinitionUpdated {
+            path: PathBuf::from("Actors/Grimm.md"),
+            definition: Definition::Actor(actor),
+        });
+        assert_eq!(json["kind"], "definition_updated");
+        assert_eq!(json["id"], "grimm-wedge");
+        assert_eq!(json["name"], "Grimm Wedge");
+
+        let invalid = event_json(&VaultEvent::DefinitionInvalid {
+            path: PathBuf::from("Journals/Broken.md"),
+            why: "bad yaml".into(),
+        });
+        assert_eq!(invalid["kind"], "definition_invalid");
+        assert_eq!(invalid["why"], "bad yaml");
     }
 }

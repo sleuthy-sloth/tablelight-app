@@ -33,10 +33,10 @@ function tokensFromState(
 /**
  * Dev wiring: pulls the scene definition, journal state, actor sheets and
  * light fields-of-view from the local vtt-dev server (proxied by Vite).
- * Token drops POST authoritative TokenMoved events to the journal; a slow
- * poll picks up any other state change (Obsidian edits, etc.). When the
- * Tauri shell lands this block becomes typed IPC through packages/protocol
- * — the SceneStore contract stays.
+ * Token drops POST authoritative TokenMoved events to the journal; an SSE
+ * subscription (/api/events) pushes vault changes from Obsidian etc., so
+ * there is no polling. When the Tauri shell lands this block becomes typed
+ * IPC through packages/protocol — the SceneStore contract stays.
  */
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -132,22 +132,55 @@ export default function App() {
         });
     });
 
-    const poll = window.setInterval(async () => {
+    // Wave 2 (D7): no polling. The host pushes vault events over SSE;
+    // state changes arrive through the POST acks — the console is the
+    // authority in dev mode.
+    const source = new EventSource("/api/events");
+    source.addEventListener("vault", (msg) => {
       try {
-        const state = await getJson<Record<string, any>>("/api/state");
-        if (state.seq !== lastSeq) {
-          lastSeq = state.seq;
-          tokens = tokensFromState(state, actors);
-          store.setTokens(tokens);
+        const ev = JSON.parse((msg as MessageEvent).data) as {
+          kind: string;
+          path?: string;
+          why?: string;
+        };
+        if (ev.kind === "definition_invalid") {
+          setHint(`needs attention: ${ev.path} — ${ev.why}`);
+          return;
         }
+        if (ev.kind === "definition_removed") {
+          setHint(`removed from vault: ${ev.path}`);
+          return;
+        }
+        if (ev.kind === "definition_updated") {
+          // an Obsidian edit touched a definition: refresh the sheets the
+          // tokens point at (scene reload lands with the renderer wave)
+          getJson<Record<string, Record<string, any>>>("/api/actors")
+            .then((fresh) => {
+              actors = fresh;
+              tokens = tokens.map((t) => {
+                const actor = actors[t.actor] ?? {};
+                return {
+                  ...t,
+                  imageUrl: `/vault/${actor.token ?? ""}`,
+                  size: (actor.token_size ?? "medium") as TokenSize,
+                };
+              });
+              store.setTokens(tokens);
+              setHint(`vault edit picked up: ${ev.path}`);
+            })
+            .catch(() => {
+              /* keep the last good view */
+            });
+        }
+        // asset_changed: bytes changed — renderer re-fetch lands wave 3
       } catch {
-        /* keep the last good view */
+        /* malformed event; ignore */
       }
-    }, 2500);
+    });
 
     return () => {
       cancelled = true;
-      window.clearInterval(poll);
+      source.close();
       handles.dispose();
     };
   }, []);

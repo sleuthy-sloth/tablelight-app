@@ -12,4 +12,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 serde_json.workspace = true
 vtt-host = { path = "../vtt-host" }
 vtt-core = { path = "../vtt-core" }
+# BroadcastStream bridges the watcher's broadcast events into axum's SSE
+# response — the push channel that retires the frontend's 2.5 s poll (D7).
+# The Tauri shell replaces this with typed IPC; the dependency goes with it.
+tokio-stream = { version = "0.1", features = ["sync"] }
 
