@@ -1,5 +1,6 @@
 ---
 type: scene
+id: yarrow-hollow
 schema: 1
 name: Yarrow Hollow
 map: assets/maps/yarrow-hollow-map.png

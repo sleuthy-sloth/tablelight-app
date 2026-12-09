@@ -66,6 +66,7 @@ A campaign is a folder. Obsidian is a first-class editor for it — including mi
 ```yaml
 ---
 type: scene
+id: yarrow-hollow
 name: Yarrow Hollow
 map: assets/maps/yarrow-hollow.webp
 grid:

@@ -1,5 +1,6 @@
 ---
 type: actor
+id: goblin-sentry
 schema: 1
 name: Goblin Sentry
 kind: npc

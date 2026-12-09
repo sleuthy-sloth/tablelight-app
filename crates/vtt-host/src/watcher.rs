@@ -131,7 +131,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    const SCENE: &str = "---\ntype: scene\nname: Yarrow Hollow\nmap: m.webp\n---\nbody\n";
+    const SCENE: &str = "---\ntype: scene\nid: yarrow\nschema: 1\nname: Yarrow Hollow\nmap: m.webp\n---\nbody\n";
 
     fn rel(root: &Path, rel: &str) -> (PathBuf, PathBuf) {
         let full = root.join(rel);

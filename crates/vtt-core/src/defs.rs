@@ -13,6 +13,39 @@ use std::collections::BTreeSet;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// The stable identity a definition must carry (H1 / ADR 0007). The journal
+/// stores this, never the display name.
+fn validate_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err(
+            "`id:` is required and must not be empty — it is the stable identity the journal \
+             stores (docs/adr/0007); `name:` is display-only and may change freely"
+                .into(),
+        );
+    }
+    if !id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(format!(
+            "`id: {id}` must be lowercase letters, digits and dashes only"
+        ));
+    }
+    Ok(())
+}
+
+/// The file-format version this build understands (D12 / ADR — the schema is
+/// a public API: files outlive the app).
+fn validate_schema(schema: u32) -> Result<(), String> {
+    if schema > SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported `schema: {schema}` — this build understands 1..={SCHEMA_VERSION}; \
+             the file was written by a newer version of the app"
+        ));
+    }
+    // A missing `schema:` defaults to 1 via serde. Surfacing that as a
+    // warning needs the scanner's error channel (wave 1); it is safe to
+    // default silently because version 1 is the only version so far.
+    Ok(())
+}
+
 /// Map-space pixel coordinates (u32 tuples in YAML: `a: [140, 70]`).
 pub type Px = u32;
 /// Distances measured in grid cells.
@@ -142,8 +175,22 @@ fn default_volume() -> f32 {
     0.5
 }
 
+fn default_schema() -> u32 {
+    SCHEMA_VERSION
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
+    /// Stable identity, unique within the vault (H1). Never derived from
+    /// the filename or the display name. `#[serde(default)]` so a missing
+    /// id reaches `validate_id`, which explains the requirement — a bare
+    /// serde "missing field" error would not.
+    #[serde(default)]
+    pub id: String,
+    /// File-format version. Missing defaults to 1; newer values are
+    /// rejected with the file name by the parser (D12).
+    #[serde(default = "default_schema")]
+    pub schema: u32,
     pub name: String,
     pub map: String,
     #[serde(default)]
@@ -166,6 +213,8 @@ impl Scene {
     /// Cheap structural validation. Reported like a compiler error by
     /// `vtt doctor`, never as a stack trace.
     pub fn validate(&self) -> Result<(), String> {
+        validate_id(&self.id)?;
+        validate_schema(self.schema)?;
         if self.grid.kind != GridType::None && self.grid.cell == 0 {
             return Err("grid.cell must be > 0 when a grid type is set".into());
         }
@@ -228,6 +277,14 @@ pub struct ActorCore {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Actor {
+    /// Stable identity, unique within the vault (H1). Never derived from
+    /// the filename or the display name. `#[serde(default)]` so a missing
+    /// id reaches `validate_id`, which explains the requirement.
+    #[serde(default)]
+    pub id: String,
+    /// File-format version. Missing defaults to 1; newer values rejected.
+    #[serde(default = "default_schema")]
+    pub schema: u32,
     pub name: String,
     pub kind: ActorKind,
     pub token: String,
@@ -244,6 +301,8 @@ pub struct Actor {
 
 impl Actor {
     pub fn validate(&self) -> Result<(), String> {
+        validate_id(&self.id)?;
+        validate_schema(self.schema)?;
         if self.core.max_hp < 1 {
             return Err(format!("max_hp {} below 1", self.core.max_hp));
         }
@@ -270,6 +329,7 @@ mod tests {
     #[test]
     fn scene_validation_catches_structural_errors() {
         let mut scene = Scene {
+            id: "x".into(),
             name: "X".into(),
             map: "assets/maps/x.webp".into(),
             ..Default::default()
@@ -308,8 +368,31 @@ mod tests {
     }
 
     #[test]
-    fn actor_validation() {
-        let actor = Actor {
+    fn identity_and_schema_are_enforced() {
+        let mut actor = test_actor("grimm-wedge");
+        assert!(actor.validate().is_ok());
+
+        // an empty id is the exact bug H1 exists to prevent
+        actor.id = String::new();
+        let err = actor.validate().unwrap_err();
+        assert!(err.contains("id:"), "{err}");
+
+        // ids are slugs: the journal stores them verbatim
+        actor.id = "Grimm Wedge".into();
+        let err = actor.validate().unwrap_err();
+        assert!(err.contains("lowercase"), "{err}");
+
+        // a newer file format is rejected, not silently accepted
+        actor.id = "grimm-wedge".into();
+        actor.schema = SCHEMA_VERSION + 1;
+        let err = actor.validate().unwrap_err();
+        assert!(err.contains("schema"), "{err}");
+    }
+
+    fn test_actor(id: &str) -> Actor {
+        Actor {
+            id: id.into(),
+            schema: SCHEMA_VERSION,
             name: "Grimm Wedge".into(),
             kind: ActorKind::Pc,
             token: "assets/tokens/grimm.png".into(),
@@ -323,7 +406,12 @@ mod tests {
             },
             system: None,
             conditions: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn actor_validation() {
+        let actor = test_actor("grimm-wedge");
         assert!(actor.validate().is_ok());
         assert_eq!(
             ActorKind::default(),

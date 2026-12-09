@@ -200,6 +200,8 @@ mod tests {
     fn scene_fov_skips_attached_lights() {
         use crate::defs::*;
         let scene = Scene {
+            id: "t".into(),
+            schema: SCHEMA_VERSION,
             name: "t".into(),
             map: "m".into(),
             grid: Grid { kind: GridType::Square, cell: 70, origin: (0, 0) },

@@ -83,9 +83,9 @@ mod tests {
     use super::*;
     use vtt_core::defs::{FogMode, GridType, VisionMode};
 
-    const SCENE: &str = "---\ntype: scene\nname: Yarrow Hollow\nmap: assets/maps/yarrow-hollow.webp\ngrid:\n  type: square\n  cell: 70\n  origin: [140, 70]\nwalls:\n  - { a: [140, 70], b: [210, 70], kind: wall }\n  - { a: [210, 70], b: [210, 210], kind: door, closed: true }\nlights:\n  - id: torch-bar\n    pos: [245, 105]\n    cell_radius: 12\n    color: \"#ff9a3c\"\n    intensity: 0.85\n    flicker: true\nfog:\n  mode: explored\n  mask: assets/derived/yarrow-hollow.fog.png\npins:\n  - { id: crack, pos: [525, 175], label: \"Loose masonry\", link: \"[[Secret Door]]\" }\n---\nThe goblin sentries rotate every two hours.\n";
+    const SCENE: &str = "---\ntype: scene\nid: yarrow-hollow\nschema: 1\nname: Yarrow Hollow\nmap: assets/maps/yarrow-hollow.webp\ngrid:\n  type: square\n  cell: 70\n  origin: [140, 70]\nwalls:\n  - { a: [140, 70], b: [210, 70], kind: wall }\n  - { a: [210, 70], b: [210, 210], kind: door, closed: true }\nlights:\n  - id: torch-bar\n    pos: [245, 105]\n    cell_radius: 12\n    color: \"#ff9a3c\"\n    intensity: 0.85\n    flicker: true\nfog:\n  mode: explored\n  mask: assets/derived/yarrow-hollow.fog.png\npins:\n  - { id: crack, pos: [525, 175], label: \"Loose masonry\", link: \"[[Secret Door]]\" }\n---\nThe goblin sentries rotate every two hours.\n";
 
-    const ACTOR: &str = "---\ntype: actor\nname: Grimm Wedge\nkind: pc\ntoken: assets/tokens/grimm.png\ntoken_size: medium\ncore:\n  hp: 34\n  max_hp: 40\n  ac: 16\n  speed: 30\n  vision:\n    range: 6\n    mode: darkvision\n    tint: \"#7ab8ff\"\nsystem:\n  ruleset: dnd5e-2024\n  level: 5\n  abilities: { STR: 16, DEX: 14, CON: 14, INT: 10, WIS: 12, CHA: 10 }\nconditions: []\n---\n## Background\n";
+    const ACTOR: &str = "---\ntype: actor\nid: grimm-wedge\nschema: 1\nname: Grimm Wedge\nkind: pc\ntoken: assets/tokens/grimm.png\ntoken_size: medium\ncore:\n  hp: 34\n  max_hp: 40\n  ac: 16\n  speed: 30\n  vision:\n    range: 6\n    mode: darkvision\n    tint: \"#7ab8ff\"\nsystem:\n  ruleset: dnd5e-2024\n  level: 5\n  abilities: { STR: 16, DEX: 14, CON: 14, INT: 10, WIS: 12, CHA: 10 }\nconditions: []\n---\n## Background\n";
 
     #[test]
     fn splits_frontmatter_and_body() {
@@ -106,6 +106,8 @@ mod tests {
         else {
             panic!("expected a scene");
         };
+        assert_eq!(scene.id, "yarrow-hollow");
+        assert_eq!(scene.schema, 1);
         assert_eq!(scene.name, "Yarrow Hollow");
         assert_eq!(scene.grid.kind, GridType::Square);
         assert_eq!(scene.grid.cell, 70);
@@ -154,5 +156,50 @@ mod tests {
 
         let broken_yaml = "---\ntype: scene\nname: [unclosed\n---\n";
         assert!(parse_definition(broken_yaml, "Scenes/X.md").is_err());
+    }
+
+    #[test]
+    fn identity_is_required_and_stable() {
+        // H1: `id:` is the stable identity the journal stores. A file
+        // without it is rejected with an explanation, not silently keyed
+        // on something derived.
+        let no_id = "---\ntype: actor\nname: Grimm Wedge\nkind: pc\ntoken: t.png\ncore:\n  hp: 1\n  max_hp: 1\n  ac: 10\n  speed: 30\n  vision:\n    range: 6\n    mode: normal\n---\n";
+        let err = parse_definition(no_id, "Actors/PCs/Grimm Wedge.md")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Actors/PCs/Grimm Wedge.md") && err.contains("id:"),
+            "error names the file and the missing identity: {err}"
+        );
+
+        // renaming the DISPLAY name does not touch the identity
+        let renamed = ACTOR.replace("name: Grimm Wedge", "name: G. Wedge-Ashenfallow");
+        let Definition::Actor(actor) = parse_definition(&renamed, "Actors/PCs/Grimm Wedge.md")
+            .unwrap()
+        else {
+            panic!("expected an actor");
+        };
+        assert_eq!(
+            actor.id, "grimm-wedge",
+            "the id survives a display-name edit"
+        );
+        assert_eq!(actor.name, "G. Wedge-Ashenfallow");
+    }
+
+    #[test]
+    fn a_newer_schema_is_rejected_naming_the_file() {
+        let future = "---\ntype: scene\nid: x\nschema: 2\nname: X\nmap: m.png\n---\n";
+        let err = parse_definition(future, "Scenes/X.md").unwrap_err().to_string();
+        assert!(
+            err.contains("Scenes/X.md") && err.contains("schema: 2"),
+            "the error names the file and the offending version: {err}"
+        );
+
+        // a missing schema defaults to the current version
+        let no_schema = "---\ntype: scene\nid: x\nname: X\nmap: m.png\n---\n";
+        let Definition::Scene(scene) = parse_definition(no_schema, "Scenes/X.md").unwrap() else {
+            panic!("expected a scene");
+        };
+        assert_eq!(scene.schema, 1, "missing schema defaults to 1");
     }
 }

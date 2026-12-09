@@ -1,5 +1,6 @@
 ---
 type: actor
+id: grimm-wedge
 schema: 1
 name: Grimm Wedge
 kind: pc

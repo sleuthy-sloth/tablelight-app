@@ -87,6 +87,7 @@ Yarrow-Hollow-Campaign/
 ```yaml
 ---
 type: scene
+id: yarrow-hollow
 schema: 1
 name: Yarrow Hollow
 map: assets/maps/yarrow-hollow.webp        # derived, what players see
@@ -128,6 +129,7 @@ GM notes in the body.
 ```yaml
 ---
 type: actor
+id: grimm-wedge
 schema: 1
 name: Grimm Wedge
 kind: pc                        # pc | npc | monster
