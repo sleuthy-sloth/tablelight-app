@@ -10,7 +10,7 @@ importers:
 
   apps/gm:
     dependencies:
-      '@gridloom/render-core':
+      '@tablelight/render-core':
         specifier: workspace:*
         version: link:../../packages/render-core
       react:
@@ -38,7 +38,7 @@ importers:
 
   apps/player:
     dependencies:
-      '@gridloom/render-core':
+      '@tablelight/render-core':
         specifier: workspace:*
         version: link:../../packages/render-core
     devDependencies:

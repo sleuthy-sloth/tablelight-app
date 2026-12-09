@@ -1,6 +1,6 @@
 [package]
 name = "vtt-host"
-description = "Gridloom's Tauri backend: vault IO, file watching, the asset pipeline, and the event log. Owns the filesystem; owns no sockets."
+description = "Tablelight's Tauri backend: vault IO, file watching, the asset pipeline, and the event log. Owns the filesystem; owns no sockets."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

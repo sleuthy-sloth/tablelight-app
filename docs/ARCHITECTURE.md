@@ -1,4 +1,4 @@
-# Gridloom — Architecture
+# Tablelight — Architecture
 
 Design document for a local-first virtual tabletop: the speed of Owlbear Rodeo, the plain-text knowledge management of Obsidian, the lighting and fog of Foundry VTT — without cloud hosting, subscriptions, Docker, or port forwarding.
 

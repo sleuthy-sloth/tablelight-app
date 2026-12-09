@@ -1,6 +1,6 @@
 [package]
 name = "vtt-signal"
-description = "Gridloom's minimal WebRTC signaling relay: SDP/ICE handshake only, room codes, zero persistence."
+description = "Tablelight's minimal WebRTC signaling relay: SDP/ICE handshake only, room codes, zero persistence."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

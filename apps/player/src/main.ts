@@ -1,4 +1,4 @@
-import { SceneStore, createTabletop } from "@gridloom/render-core";
+import { SceneStore, createTabletop } from "@tablelight/render-core";
 
 const canvas = document.querySelector<HTMLCanvasElement>("#tabletop");
 if (!canvas) throw new Error("#tabletop canvas missing");

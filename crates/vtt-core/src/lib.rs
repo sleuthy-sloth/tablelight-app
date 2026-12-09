@@ -1,4 +1,4 @@
-//! vtt-core — Gridloom's pure domain core.
+//! vtt-core — Tablelight's pure domain core.
 //!
 //! Rules of the crate, enforced by review and by tests:
 //!

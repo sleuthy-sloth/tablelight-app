@@ -4,7 +4,7 @@ import {
   createTabletop,
   type TokenSize,
   type TokenView,
-} from "@gridloom/render-core";
+} from "@tablelight/render-core";
 
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url);
@@ -156,7 +156,7 @@ export default function App() {
     <>
       <canvas id="tabletop" ref={canvasRef} />
       <div id="hint" ref={hintRef}>
-        Gridloom GM console — loading the vault…
+        Tablelight GM console — loading the vault…
       </div>
     </>
   );

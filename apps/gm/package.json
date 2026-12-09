@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@gridloom/render-core": "workspace:*",
+    "@tablelight/render-core": "workspace:*",
     "react": "*",
     "react-dom": "*"
   },

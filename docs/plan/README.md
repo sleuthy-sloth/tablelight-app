@@ -1,5 +1,7 @@
 # Gridloom: Development and Improvement Plan
 
+> **Note (2026-12-09):** the project was renamed to **Tablelight** after this set was written. "Gridloom" below refers to the same codebase at tree `6857a2d`; the repository now lives at `sleuthy-sloth/tablelight-app`.
+
 Status: v1.0 of the planning set. Gridloom already exists — this set is a gap analysis and work plan for a pre-alpha repository, not a greenfield blueprint.
 
 Verified against `sleuthy-sloth/gridloom` at tree `6857a2d`, `main`, 4 commits, MIT. Every claim about the code in this set was read from source, not inferred from the README. Nothing was executed: there is no shell in this environment, so all statements about *behaviour* are static reading, and are marked as such.

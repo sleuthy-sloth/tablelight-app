@@ -2,7 +2,7 @@
 
 The GM console is a Tauri v2 app: this Vite/React frontend plus a Rust
 process built on `crates/vtt-host`. The frontend here already renders
-through the shared `@gridloom/render-core` package — the same one the
+through the shared `@tablelight/render-core` package — the same one the
 player page uses.
 
 Generating the Tauri scaffolding is deliberately not committed yet; it is
@@ -11,7 +11,7 @@ desktop bundle:
 
 ```bash
 pnpm --filter gm add -D @tauri-apps/cli
-pnpm --filter gm tauri init   # app name: gridloom · dev URL: http://localhost:1420
+pnpm --filter gm tauri init   # app name: tablelight · dev URL: http://localhost:1420
 ```
 
 Then:

@@ -1,14 +1,16 @@
-# Gridloom
+# Tablelight
 
-[![CI](https://github.com/sleuthy-sloth/gridloom/actions/workflows/ci.yml/badge.svg)](https://github.com/sleuthy-sloth/gridloom/actions/workflows/ci.yml)
+[![CI](https://github.com/sleuthy-sloth/tablelight-app/actions/workflows/ci.yml/badge.svg)](https://github.com/sleuthy-sloth/tablelight-app/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-stable-DEA584?logo=rust&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/typescript-strict-3178C6?logo=typescript&logoColor=white)
 ![Status](https://img.shields.io/badge/status-pre--alpha-orange)
 
-A local-first virtual tabletop. Your campaign lives in Markdown files you own. Your players open a link in a browser. No cloud service, no subscription, no Docker container, no port forwarding.
+Your campaign is a folder of notes. Your table is a screen — in the room, or across three time zones.
 
-Gridloom exists because three things I want have never shipped in the same app:
+No cloud service, no subscription, no Docker container, no port forwarding. A table console for in-person RPGs that plays just as well online: the GM runs a desktop app, the campaign is a folder of Obsidian-compatible Markdown, and the map goes on the TV (or on everyone's screen, in Phase 2).
+
+Tablelight exists because three things I want have never shipped in the same app:
 
 - **Owlbear Rodeo's frictionlessness** — the GM opens an app, players open a URL, dice roll in seconds. No "setting up a server" step.
 - **Obsidian's plain-text files** — the campaign is a folder of Markdown + YAML frontmatter you can edit, sync, and version like any other notes. Open it in Obsidian *while the game runs*; edits hot-reload.
@@ -21,7 +23,7 @@ Gridloom exists because three things I want have never shipped in the same app:
 | Foundry VTT | yes — self-hosted or rented | proprietary DB + JSON | mild | $50 + hosting |
 | Owlbear Rodeo | no | images on their cloud | yes | freemium |
 | Roll20 | no | their database | yes | subscription |
-| **Gridloom** | **no — the GM's machine is the server** | **Markdown you own** | **no** | **free, open source** |
+| **Tablelight** | **no — the GM's machine is the server** | **Markdown you own** | **no** | **free, open source** |
 
 ## Status: pre-alpha
 
