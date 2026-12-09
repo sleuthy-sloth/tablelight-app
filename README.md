@@ -69,6 +69,7 @@ type: scene
 id: yarrow-hollow
 name: Yarrow Hollow
 map: assets/maps/yarrow-hollow.webp
+map_size: [1120, 840]
 grid:
   type: square
   cell: 70              # px per cell in map pixels

@@ -12,10 +12,12 @@
 //! - [`error`] — human-readable host errors
 //! - [`vault`] — frontmatter splitting + definition parsing/validation
 //! - [`journal`] — the append-only event log, replay, snapshots
+//! - [`session`] — the single writer: journal + state, opened once
 //! - [`watcher`] — external-edit detection → typed `VaultEvent`s
 
 pub mod error;
 pub mod journal;
+pub mod session;
 pub mod vault;
 pub mod watcher;
 

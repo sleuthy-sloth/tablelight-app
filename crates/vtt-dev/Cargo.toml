@@ -13,5 +13,3 @@ serde_json.workspace = true
 vtt-host = { path = "../vtt-host" }
 vtt-core = { path = "../vtt-core" }
 
-[dev-dependencies]
-tempfile = "3"

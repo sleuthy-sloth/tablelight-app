@@ -195,6 +195,11 @@ pub struct Scene {
     pub map: String,
     #[serde(default)]
     pub map_source: Option<String>,
+    /// Map image size in map-space pixels, when the author records it.
+    /// Optional: the host uses it to bound-check token cells (D14); the
+    /// renderer measures the image itself and ignores this.
+    #[serde(default)]
+    pub map_size: Option<(Px, Px)>,
     #[serde(default)]
     pub grid: Grid,
     #[serde(default)]

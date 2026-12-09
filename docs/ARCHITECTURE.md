@@ -91,6 +91,7 @@ id: yarrow-hollow
 schema: 1
 name: Yarrow Hollow
 map: assets/maps/yarrow-hollow.webp        # derived, what players see
+map_size: [1120, 840]
 map_source: assets/maps/yarrow-hollow.png  # original, GM-kept
 grid:
   type: square            # square | hex-pointy | hex-flat | none

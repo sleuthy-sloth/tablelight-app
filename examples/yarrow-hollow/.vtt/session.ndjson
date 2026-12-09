@@ -3,3 +3,4 @@
 {"seq":2,"ts":1765200002000,"author":"gm","event":{"type":"token_placed","token":"sentry","actor":"goblin-sentry","cell":[9,5],"hidden":true}}
 {"seq":3,"ts":1765200003000,"author":"gm","event":{"type":"token_moved","token":"grimm","to":[5,7]}}
 {"seq":4,"ts":1765200004000,"author":"gm","event":{"type":"dice_rolled","seed":42,"sides":20,"count":1,"modifier":3}}
+{"seq":5,"ts":1796788862626,"author":"gm","event":{"type":"token_placed","token":"t1","actor":"grimm-wedge","cell":[5,5],"hidden":false}}

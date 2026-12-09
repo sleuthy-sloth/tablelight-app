@@ -21,6 +21,13 @@ use vtt_core::defs::Definition;
 pub enum VaultEvent {
     /// A parsed, validated definition changed. Renderer + UI refresh.
     DefinitionUpdated { path: PathBuf, definition: Definition },
+    /// A definition file exists but does not parse (half-typed YAML in
+    /// Obsidian). The UI lists it as "needs attention" with the file name
+    /// and the fault — it never blanks the scene (D6).
+    DefinitionInvalid { path: PathBuf, why: String },
+    /// The definition file is gone. The index drops it on the next
+    /// refresh; its historical journal events stay inert, not broken.
+    DefinitionRemoved { path: PathBuf },
     /// An asset's content changed; `hash` is its new blake3 id — players
     /// fetch by hash, so this alone is the whole asset sync story.
     AssetChanged { path: PathBuf, hash: String },
@@ -89,7 +96,21 @@ fn process_path(
     let Ok(rel) = path.strip_prefix(root) else { return };
     match classify(rel) {
         PathClass::Definition => {
-            let Ok(text) = std::fs::read_to_string(path) else { return };
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // deleted (or moved): forget its hash so a recreated
+                    // file at the same path emits again
+                    cache.remove(rel);
+                    out.push(VaultEvent::DefinitionRemoved {
+                        path: rel.to_path_buf(),
+                    });
+                    return;
+                }
+                // transient IO error (sync lag, permission race): the next
+                // event for the path retries
+                Err(_) => return,
+            };
             let hash = hash_of(text.as_bytes());
             if cache.get(rel) == Some(&hash) {
                 return; // no-op write (including the app's own)
@@ -100,9 +121,13 @@ fn process_path(
                     path: rel.to_path_buf(),
                     definition,
                 }),
-                // A half-saved or hand-broken file is doctor territory, not
-                // a crash: skip it and let the next save retry.
-                Err(_) => {}
+                // A half-saved or hand-broken file is reported, not a
+                // crash: the UI shows the file and the fault, and the next
+                // save retries (D6).
+                Err(e) => out.push(VaultEvent::DefinitionInvalid {
+                    path: rel.to_path_buf(),
+                    why: e.to_string(),
+                }),
             }
         }
         PathClass::Asset => {
@@ -167,6 +192,56 @@ mod tests {
         fs::write(&file, SCENE.replace("Yarrow Hollow", "Yarrow Hollow II")).unwrap();
         process_path(&root, &file, &mut cache, &mut out);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn invalid_definitions_emit_their_fault() {
+        let dir = TempDir::new().unwrap();
+        let (root, file) = rel(dir.path(), "Scenes/Yarrow.md");
+        fs::write(&file, "---\ntype: scene\nname: [unclosed\n---\n").unwrap();
+
+        let mut cache = HashMap::new();
+        let mut out = Vec::new();
+        process_path(&root, &file, &mut cache, &mut out);
+        let VaultEvent::DefinitionInvalid { path, why } = out.remove(0) else {
+            panic!("expected an invalid-definition event");
+        };
+        assert_eq!(path, PathBuf::from("Scenes/Yarrow.md"));
+        assert!(why.contains("Scenes/Yarrow.md"), "the fault names the file: {why}");
+
+        // fixing the file emits a normal update, not another invalid
+        fs::write(&file, SCENE).unwrap();
+        out.clear();
+        process_path(&root, &file, &mut cache, &mut out);
+        assert!(matches!(out.remove(0), VaultEvent::DefinitionUpdated { .. }));
+    }
+
+    #[test]
+    fn deleted_definitions_emit_removal_and_a_recreated_file_emits_again() {
+        let dir = TempDir::new().unwrap();
+        let (root, file) = rel(dir.path(), "Scenes/Yarrow.md");
+        fs::write(&file, SCENE).unwrap();
+
+        let mut cache = HashMap::new();
+        let mut out = Vec::new();
+        process_path(&root, &file, &mut cache, &mut out);
+        assert_eq!(out.len(), 1, "first sight");
+
+        // gone: removal, and the hash cache forgets the path
+        fs::remove_file(&file).unwrap();
+        out.clear();
+        process_path(&root, &file, &mut cache, &mut out);
+        let VaultEvent::DefinitionRemoved { path } = out.remove(0) else {
+            panic!("expected a removal event");
+        };
+        assert_eq!(path, PathBuf::from("Scenes/Yarrow.md"));
+        assert!(!cache.contains_key(&path), "a recreated file must emit again");
+
+        // recreated at the same path: a full event, not a suppressed no-op
+        fs::write(&file, SCENE).unwrap();
+        out.clear();
+        process_path(&root, &file, &mut cache, &mut out);
+        assert!(matches!(out.remove(0), VaultEvent::DefinitionUpdated { .. }));
     }
 
     #[test]

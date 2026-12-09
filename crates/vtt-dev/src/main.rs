@@ -1,21 +1,25 @@
 //! vtt-dev — temporary dev harness.
 //!
+//! Thin HTTP routing over the host's real types (H2): every endpoint below
+//! is a few lines around `Vault`, `Session`, and the journal — the same
+//! code the Tauri IPC layer will own.
+//!
 //! Endpoints:
 //! - `GET /health`                       → "ok"
 //! - `GET /vault/<rel path>`             → raw asset bytes (traversal-guarded)
 //! - `GET /api/definition?path=<rel.md>` → parsed + validated definition JSON
 //! - `GET /api/actors`                   → map of actor id → actor JSON
 //! - `GET /api/state`                    → journal replay → current State JSON
-//! - `POST /api/event`                   → apply + append `{author, event}` to
-//!   the session journal; returns `{seq, hash}`. This is the authoritative
-//!   write loop the Tauri IPC layer will own. Writers are serialised by a
-//!   process-wide lock so two racing requests can never assign the same
-//!   sequence number (D1); wave 1's `Session` in vtt-host replaces this.
+//! - `POST /api/event`                   → validate against the vault, apply,
+//!   append; returns `{seq, hash}`. The authoritative write loop. Writers
+//!   serialise through one `Mutex<Session>` (H3) so two racing requests can
+//!   never assign the same sequence number.
 //! - `GET /api/visibility`               → per-light visibility polygons for
 //!   the scene (CPU sweep; fog is GM-authoritative state, docs §4).
 //!
-//! Every state read replays the journal file fresh, so external edits land
-//! on the next poll without special casing.
+//! Reads still replay the journal fresh, so external edits land on the
+//! next poll; wave 2 serves them from the snapshot-backed Session and
+//! retires the poll (D7).
 //!
 //! Usage: `cargo run -p vtt-dev -- <vault-root>` (PORT env overrides 3100).
 
@@ -30,41 +34,25 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use vtt_core::defs::{Definition, Scene};
 use vtt_core::{state_hash, Event};
-use vtt_host::{journal, vault::parse_definition, HostError};
+use vtt_host::{
+    journal,
+    session::Session,
+    vault::{parse_definition, resolve, validate_event, Vault},
+    HostError,
+};
 
 #[derive(Clone)]
 struct Ctx {
     root: PathBuf,
-    /// Serialises journal writers: replay → apply → append happens inside
-    /// this lock, so two concurrent POSTs can never assign the same seq
-    /// (D1). Wave 1's `Session` in vtt-host replaces this.
-    write_lock: Arc<Mutex<()>>,
-}
-
-/// Resolve a vault-relative request path, refusing any escape. Pure and
-/// unit-tested — this guard is the only thing between the browser and the
-/// rest of the filesystem.
-fn resolve_safe(root: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.is_empty() {
-        return None;
-    }
-    let rel_path = Path::new(rel);
-    for component in rel_path.components() {
-        match component {
-            Component::Normal(_) => {}
-            _ => return None, // RootDir, Prefix, CurDir, ParentDir — reject
-        }
-    }
-    let full = root.join(rel_path);
-    if !full.is_file() {
-        return None;
-    }
-    Some(full)
+    /// The single writer (H3): opened lazily on the first write, then kept
+    /// for the process lifetime. Sequence numbers are assigned inside this
+    /// lock, so two concurrent POSTs can never collide.
+    session: Arc<Mutex<Option<Session>>>,
 }
 
 fn mime_for(path: &Path) -> &'static str {
@@ -85,104 +73,49 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
-/// Index the vault's actors by their explicit frontmatter `id:` (H1, D4).
-/// Identity is the id — never the display name, never the filename. Two
-/// files claiming the same id produce a warning; the vault scan (wave 1)
-/// turns that into a hard vault-level error with both paths.
-fn index_actors(root: &Path) -> (serde_json::Map<String, Value>, Vec<String>) {
-    let mut files = Vec::new();
-    collect_markdown(&root.join("Actors"), &mut files);
-
-    let mut actors = serde_json::Map::new();
-    let mut warnings = Vec::new();
-    for file in files {
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        let rel = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .into_owned();
-        let Ok(Definition::Actor(actor)) = parse_definition(&text, &rel) else { continue };
-        let id = actor.id.clone();
-        if actors.contains_key(&id) {
-            warnings.push(format!(
-                "duplicate actor id `{id}` — the definition at {rel} shadows an earlier one; \
-                 give one of them a distinct `id:`"
-            ));
-        }
-        match serde_json::to_value(&actor) {
-            Ok(value) => {
-                actors.insert(id, value);
-            }
-            Err(_) => continue,
-        };
-    }
-    (actors, warnings)
+fn internal(e: impl std::fmt::Display) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
 }
 
-fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_markdown(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            out.push(path);
-        }
-    }
+fn unprocessable(e: impl std::fmt::Display) -> Response {
+    (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
 }
 
-/// Newest session journal: `session.ndjson` wins, else max `session-*.ndjson`.
-fn find_journal(root: &Path) -> Option<PathBuf> {
-    let dir = root.join(".vtt");
-    let mut best: Option<(String, PathBuf)> = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        let name = path.file_name()?.to_string_lossy().into_owned();
-        let is_session = name == "session.ndjson" || name.starts_with("session-");
-        if path.extension().and_then(|e| e.to_str()) == Some("ndjson") && is_session {
-            if best.as_ref().is_none_or(|(n, _)| name >= *n) {
-                best = Some((name, path));
+/// The scene to work with: `?path=` if given, else the vault's default
+/// scene (`Campaign.md`'s `default_scene:`, else first scene by id — D5).
+fn scene_from_params(root: &Path, params: &HashMap<String, String>) -> Result<Scene, Response> {
+    match params.get("path") {
+        Some(rel) => {
+            let file =
+                resolve(root, rel)
+                    .ok_or_else(|| (StatusCode::NOT_FOUND, format!("no such file: {rel}")).into_response())?;
+            let text = std::fs::read_to_string(&file).map_err(internal)?;
+            let rel_display = file
+                .strip_prefix(root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .into_owned();
+            match parse_definition(&text, &rel_display) {
+                Ok(Definition::Scene(scene)) => Ok(scene),
+                Ok(_) => Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("{rel_display} is not a scene"),
+                )
+                    .into_response()),
+                Err(e) => Err(unprocessable(e)),
             }
         }
-    }
-    best.map(|(_, path)| path)
-}
-
-/// The scene to work with: `?path=` if given, else the first `Scenes/*.md`.
-fn find_scene(ctx: &Ctx, params: &HashMap<String, String>) -> Result<Scene, Response> {
-    let path = if let Some(rel) = params.get("path") {
-        resolve_safe(&ctx.root, rel).ok_or_else(|| {
-            (StatusCode::NOT_FOUND, format!("no such file: {rel}")).into_response()
-        })?
-    } else {
-        let mut files = Vec::new();
-        collect_markdown(&ctx.root.join("Scenes"), &mut files);
-        files
-            .into_iter()
-            .next()
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "no Scenes/*.md in vault").into_response())?
-    };
-    let rel = path
-        .strip_prefix(&ctx.root)
-        .unwrap_or(&path)
-        .to_string_lossy()
-        .into_owned();
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-    match parse_definition(&text, &rel) {
-        Ok(Definition::Scene(scene)) => Ok(scene),
-        Ok(_) => Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("{rel} is not a scene"),
-        )
-            .into_response()),
-        Err(e) => Err((StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()),
+        None => {
+            let vault = Vault::open(root).map_err(internal)?;
+            vault.default_scene().cloned().ok_or_else(|| {
+                (StatusCode::NOT_FOUND, "no Scenes/*.md in vault".to_string()).into_response()
+            })
+        }
     }
 }
 
 async fn serve_file(State(ctx): State<Ctx>, AxPath(rel): AxPath<String>) -> Response {
-    match resolve_safe(&ctx.root, &rel) {
+    match resolve(&ctx.root, &rel) {
         Some(file) => match std::fs::read(&file) {
             Ok(bytes) => ([(header::CONTENT_TYPE, mime_for(&file))], bytes).into_response(),
             Err(_) => StatusCode::NOT_FOUND.into_response(),
@@ -198,70 +131,54 @@ async fn api_definition(
     let Some(rel) = params.get("path") else {
         return (StatusCode::BAD_REQUEST, "missing ?path=").into_response();
     };
-    let Some(file) = resolve_safe(&ctx.root, rel) else {
+    let Some(file) = resolve(&ctx.root, rel) else {
         return (StatusCode::NOT_FOUND, format!("no such file: {rel}")).into_response();
     };
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return internal(e),
     };
     match parse_definition(&text, rel) {
         Ok(definition) => match serde_json::to_value(&definition) {
             Ok(value) => Json(value).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => internal(e),
         },
         // pass the compiler-style message through untouched
-        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
+        Err(e) => unprocessable(e),
     }
 }
 
 async fn api_actors(State(ctx): State<Ctx>) -> Response {
-    let (actors, warnings) = index_actors(&ctx.root);
-    for warning in &warnings {
-        eprintln!("vault warning: {warning}");
+    let vault = match Vault::open(&ctx.root) {
+        Ok(vault) => vault,
+        Err(e) => return internal(e),
+    };
+    for problem in &vault.problems {
+        eprintln!("vault problem: {}: {}", problem.path.display(), problem.why);
+    }
+    let mut actors = serde_json::Map::new();
+    for def in vault.definitions.values() {
+        if let Definition::Actor(actor) = &def.definition {
+            let Ok(value) = serde_json::to_value(actor) else { continue };
+            actors.insert(def.id.clone(), value);
+        }
     }
     Json(Value::Object(actors)).into_response()
 }
 
 async fn api_state(State(ctx): State<Ctx>) -> Response {
-    match find_journal(&ctx.root) {
-        Some(path) => match journal::replay(&path) {
-            Ok((state, _)) => match serde_json::to_value(&state) {
-                Ok(value) => Json(value).into_response(),
-                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-            },
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    match journal::replay(&Vault::journal_path(&ctx.root)) {
+        Ok((state, _)) => match serde_json::to_value(&state) {
+            Ok(value) => Json(value).into_response(),
+            Err(e) => internal(e),
         },
-        None => Json(json!({ "seq": 0, "scene": null, "tokens": {}, "rolls": [] }))
-            .into_response(),
+        Err(e) => internal(e),
     }
 }
 
-/// The authoritative write path. The writer lock serialises
-/// replay → apply → append so sequence numbers stay unique even when two
-/// requests race (D1). Returns the envelope seq; the append is fsynced
-/// before it returns (ADR 0009), so a returned seq is durable.
-fn write_event(
-    root: &Path,
-    lock: &Mutex<()>,
-    author: &str,
-    event: &Event,
-) -> Result<u64, HostError> {
-    let _writer = lock.lock().expect("journal writer lock poisoned");
-    let path = find_journal(root)
-        .unwrap_or_else(|| root.join(".vtt").join("session.ndjson"));
-    let mut opened = journal::Journal::open(&path)?;
-    if let Some(backup) = &opened.recovered_backup {
-        eprintln!(
-            "journal recovered: a torn final line was repaired; the pre-repair copy is at {}",
-            backup.display()
-        );
-    }
-    opened.journal.append(&mut opened.state, author, event)
-}
-
-/// The authoritative write loop. Applies through vtt-core first — an event
-/// any peer would reject never touches the journal.
+/// The authoritative write loop. Validates against a freshly scanned vault
+/// (an actor deleted in Obsidian a second ago is already unplaceable — D14),
+/// then applies through vtt-core and appends through the single writer.
 async fn api_event(State(ctx): State<Ctx>, Json(body): Json<Value>) -> Response {
     let author = body.get("author").and_then(|v| v.as_str()).unwrap_or("gm");
     let Some(event_value) = body.get("event") else {
@@ -269,30 +186,46 @@ async fn api_event(State(ctx): State<Ctx>, Json(body): Json<Value>) -> Response 
     };
     let event: Event = match serde_json::from_value(event_value.clone()) {
         Ok(event) => event,
-        Err(e) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("unknown event: {e}"),
-            )
-                .into_response()
-        }
+        Err(e) => return unprocessable(format!("unknown event: {e}")),
     };
 
-    let seq = match write_event(&ctx.root, &ctx.write_lock, author, &event) {
+    let vault = match Vault::open(&ctx.root) {
+        Ok(vault) => vault,
+        Err(e) => return internal(e),
+    };
+
+    let mut guard = match ctx.session.lock() {
+        Ok(guard) => guard,
+        Err(_) => return internal("session writer lock poisoned"),
+    };
+    if guard.is_none() {
+        let opened = match Session::open(&Vault::journal_path(&ctx.root)) {
+            Ok(opened) => opened,
+            Err(e) => return internal(e),
+        };
+        if let Some(backup) = &opened.recovered_backup {
+            eprintln!(
+                "journal recovered: a torn final line was repaired; the pre-repair copy is at {}",
+                backup.display()
+            );
+        }
+        *guard = Some(opened.session);
+    }
+    let session = guard.as_mut().unwrap();
+
+    if let Err(why) = validate_event(&vault, session.state(), &event) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+    }
+    let seq = match session.append(author, &event) {
         Ok(seq) => seq,
         // an event the state machine rejects is the caller's mistake
-        Err(HostError::Apply(e)) => {
-            return (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
-        }
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(HostError::Apply(e)) => return unprocessable(e),
+        Err(e) => return internal(e),
     };
 
-    // the ack's hash is recomputed from the disk state, so it reflects
-    // exactly what a fresh reader would see (wave 1 serves it from memory)
-    let hash = find_journal(&ctx.root)
-        .and_then(|path| journal::replay(&path).ok())
-        .map(|(state, _)| state_hash(&state))
-        .unwrap_or_default();
+    // one writer owns the state: the ack's hash comes from the same state
+    // the append just advanced — no re-replay
+    let hash = state_hash(session.state());
     Json(json!({ "seq": seq, "hash": hash })).into_response()
 }
 
@@ -300,13 +233,13 @@ async fn api_visibility(
     State(ctx): State<Ctx>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let scene = match find_scene(&ctx, &params) {
+    let scene = match scene_from_params(&ctx.root, &params) {
         Ok(scene) => scene,
         Err(response) => return response,
     };
     match serde_json::to_value(vtt_core::visibility::scene_light_fov(&scene)) {
         Ok(value) => Json(value).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => internal(e),
     }
 }
 
@@ -334,7 +267,7 @@ async fn main() {
         .route("/api/visibility", get(api_visibility))
         .with_state(Ctx {
             root: root.clone(),
-            write_lock: Arc::new(Mutex::new(())),
+            session: Arc::new(Mutex::new(None)),
         });
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -353,81 +286,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn actors_are_indexed_by_frontmatter_id_not_display_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let actors = dir.path().join("Actors").join("PCs");
-        std::fs::create_dir_all(&actors).unwrap();
-        let mk = |name: &str, id: &str| {
-            format!(
-                "---\ntype: actor\nid: {id}\nschema: 1\nname: {name}\nkind: pc\ntoken: t.png\ncore:\n  hp: 1\n  max_hp: 1\n  ac: 10\n  speed: 30\n  vision:\n    range: 6\n    mode: normal\n---\n"
-            )
-        };
-        std::fs::write(actors.join("A.md"), mk("Grimm Wedge", "grimm-wedge")).unwrap();
-        std::fs::write(
-            actors.join("B.md"),
-            mk("Grimm Wedge the Elder", "grimm-wedge-elder"),
-        )
-        .unwrap();
-
-        let (indexed, warnings) = index_actors(dir.path());
-        assert_eq!(indexed.len(), 2, "both actors, keyed by id");
-        assert!(indexed.contains_key("grimm-wedge"));
-        assert!(indexed.contains_key("grimm-wedge-elder"));
-        assert!(warnings.is_empty(), "{warnings:?}");
-
-        // D4's regression test: renaming the display name does not move
-        // the identity, so every historical event keeps resolving
-        std::fs::write(
-            actors.join("A.md"),
-            mk("G. Wedge-Ashenfallow", "grimm-wedge"),
-        )
-        .unwrap();
-        let (indexed, _) = index_actors(dir.path());
-        assert!(
-            indexed.contains_key("grimm-wedge"),
-            "the id survives a display-name rename"
-        );
-
-        // duplicate ids warn instead of silently shadowing
-        std::fs::write(actors.join("C.md"), mk("Grimm Wedge", "grimm-wedge")).unwrap();
-        let (_, warnings) = index_actors(dir.path());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("duplicate actor id `grimm-wedge`"));
-    }
-
-    #[test]
-    fn concurrent_writers_leave_a_contiguous_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock = Arc::new(Mutex::new(()));
-        let mut handles = Vec::new();
-        for thread in 0..8u64 {
-            let lock = Arc::clone(&lock);
-            let root = dir.path().to_path_buf();
-            handles.push(std::thread::spawn(move || {
-                for i in 0..10u64 {
-                    let event = Event::DiceRolled {
-                        seed: thread * 1000 + i,
-                        sides: 6,
-                        count: 1,
-                        modifier: 0,
-                    };
-                    write_event(&root, &lock, "gm", &event)
-                        .unwrap_or_else(|e| panic!("thread {thread} event {i}: {e}"));
-                }
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        let path = find_journal(dir.path()).unwrap();
-        let (state, applied) = journal::replay(&path).unwrap();
-        assert_eq!(applied, 80, "every concurrent write landed exactly once");
-        assert_eq!(state.seq, 80, "sequence numbers are contiguous and unique");
-        assert_eq!(state.rolls.len(), 80);
-    }
-
-    #[test]
     fn mime_by_extension() {
         fn p(n: &str) -> &Path {
             Path::new(n)
@@ -436,39 +294,6 @@ mod tests {
         assert_eq!(mime_for(p("map.PNG")), "image/png");
         assert_eq!(mime_for(p("amb.ogg")), "audio/ogg");
         assert_eq!(mime_for(p("unknown.xyz")), "application/octet-stream");
-    }
-
-    #[test]
-    fn traversal_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("Scenes")).unwrap();
-        std::fs::write(dir.path().join("Scenes").join("ok.md"), "x").unwrap();
-
-        assert!(resolve_safe(dir.path(), "Scenes/ok.md").is_some());
-        assert!(resolve_safe(dir.path(), "../outside.md").is_none());
-        assert!(resolve_safe(dir.path(), "Scenes/../../secret").is_none());
-        assert!(resolve_safe(dir.path(), "/etc/passwd").is_none());
-        assert!(resolve_safe(dir.path(), "").is_none());
-        assert!(resolve_safe(dir.path(), "Scenes").is_none(), "directories are not files");
-        assert!(resolve_safe(dir.path(), "Scenes/missing.md").is_none());
-    }
-
-    #[test]
-    fn journal_discovery_prefers_newest_named_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let vtt = dir.path().join(".vtt");
-        std::fs::create_dir_all(&vtt).unwrap();
-        std::fs::write(vtt.join("session-2026-12-01.ndjson"), "").unwrap();
-        std::fs::write(vtt.join("session-2026-12-08.ndjson"), "").unwrap();
-        std::fs::write(vtt.join("snapshots.json"), "").unwrap();
-
-        assert_eq!(
-            find_journal(dir.path()).unwrap(),
-            vtt.join("session-2026-12-08.ndjson")
-        );
-
-        std::fs::write(vtt.join("session.ndjson"), "").unwrap();
-        assert_eq!(find_journal(dir.path()).unwrap(), vtt.join("session.ndjson"));
     }
 
     #[test]

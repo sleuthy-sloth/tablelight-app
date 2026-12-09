@@ -145,7 +145,7 @@ pub fn recover_torn_tail(path: &Path) -> Result<Option<PathBuf>> {
     let backup = path.with_file_name(format!("{file_name}.recovered-{ts}"));
     std::fs::copy(path, &backup)?;
     let keep = last_newline.map_or(0, |i| i + 1);
-    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
     file.set_len(keep as u64)?;
     file.sync_data()?;
     Ok(Some(backup))
